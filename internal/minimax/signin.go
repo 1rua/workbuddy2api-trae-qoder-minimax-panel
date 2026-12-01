@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/appdir"
 )
 
 // MiniMax Cloud 的签到与积分接口（逆向自客户端 signin transport）：
@@ -789,12 +791,15 @@ type PoolFile struct {
 	Accounts []*Account `json:"accounts"`
 }
 
-// PoolPath 号池文件路径：MINIMAX_POOL_FILE 优先，否则 ./data/minimax_accounts.json。
+// PoolPath 号池文件路径：MINIMAX_POOL_FILE 优先，否则 <程序目录>/data/minimax_accounts.json。
+//
+// 必须锚定程序目录而不是进程 CWD：cmd/server 不会像 launcher 那样 chdir，
+// 换个目录启动（计划任务、IDE 里直接跑）就会读到空池，看起来像「号全丢了」。
 func PoolPath() string {
 	if v := strings.TrimSpace(os.Getenv("MINIMAX_POOL_FILE")); v != "" {
 		return v
 	}
-	return filepath.Join("data", "minimax_accounts.json")
+	return appdir.Resolve(filepath.Join("data", "minimax_accounts.json"))
 }
 
 // Fingerprint 由 token 派生稳定短 id（同一 token 永远同一 id）。
