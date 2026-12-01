@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,8 +21,8 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/gemini"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/ideauth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/mmapi"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
@@ -89,7 +90,7 @@ import (
 // 实测）—— 不再拿 agentAccountScope 猜分组（实测两个号 scope 不同却共享一份额度）；
 // 跨号判定改成**只读**（GET .../campaigns/{cid}/reward），不会动到别人的额度；
 // 号池里的 scope 改为按账号自身解析（原来读的是主文件的 scope，会记错号）。
-const appVersion = "1.15.15-panel"
+const appVersion = "1.15.16-panel"
 
 // traeRateRange 汇总 Trae 目录的消耗倍率区间（启动日志用）。
 func traeRateRange(ms []traechat.ModelInfo) string {
@@ -379,6 +380,7 @@ func Run() {
 		RedisMode:   redisMode,
 		StickyCount: sessCount,
 		Version:     appVersion,
+		Listen:      cfg.Listen,
 		Live:        live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
@@ -551,10 +553,29 @@ func Run() {
 	}()
 
 	log.Printf("workbuddy2api listening on %s (api_key=%v)，管理面板 http://127.0.0.1%s/panel/", cfg.Listen, cfg.APIKey != "", panelListenPath(cfg.Listen))
+	// 暴露面告警：监听所有网卡时，api_key 为空等于把全部写接口（签到/切号/删号）交给同网段。
+	// 只在启动日志提示，不自动改监听/密钥——那会把用户锁在面板外。
+	if lanExposed(cfg.Listen) {
+		if cfg.APIKey == "" {
+			log.Printf("WARN: 面板监听在所有网卡且未设置 api_key，同网段设备可调用全部写接口；建议 listen=127.0.0.1:7863 或设置 api_key")
+		} else {
+			log.Printf("WARN: 面板监听在所有网卡（%s），请确认 api_key 足够强", cfg.Listen)
+		}
+	}
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http: %v", err)
 	}
 	log.Printf("bye")
+}
+
+// lanExposed 判断监听地址是否暴露在局域网（空 / 0.0.0.0 / :: 均视为所有网卡）。
+func lanExposed(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(host, "[]")
+	return host == "" || host == "0.0.0.0" || host == "::"
 }
 
 // warmModelRates 启动预热各域模型积分倍率表（供积分保底的目录兜底判定）。

@@ -56,7 +56,7 @@ var traeOAuthState struct {
 	state     string
 	createdAt time.Time
 	done      bool
-	ok        bool         // done 时：是否成功
+	ok        bool // done 时：是否成功
 	message   string
 	ln        net.Listener // 非 nil = 回调服务器已在监听
 	srv       *http.Server

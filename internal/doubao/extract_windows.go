@@ -129,7 +129,10 @@ func decryptCookieValue(key, enc []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(plain) > 32 {
+	// 边界必须是 >=32 而不是 >32：值**恰好为空**时明文就是 32 字节校验块，
+	// 用 >32 会把这 32 字节二进制哈希当成 Cookie 值存进去（注入页面就是一堆乱码，
+	// 签到必然判未登录）。空值应返回 ""，由调用方跳过。
+	if len(plain) >= 32 {
 		// 32 字节校验块之后才是真实值；若整体都是可打印 ASCII 则原样返回（兼容）。
 		printable := true
 		for _, b := range plain {

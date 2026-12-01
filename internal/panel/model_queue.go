@@ -91,9 +91,9 @@ func (p *Panel) modelQueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"locks": locks,
-		"trae":  trae,
+		"ok":        true,
+		"locks":     locks,
+		"trae":      trae,
 		"trae_chat": chat,
 		"qoder": map[string]any{
 			"has_model_queue": false,

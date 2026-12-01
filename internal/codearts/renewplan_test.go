@@ -211,7 +211,7 @@ func TestDecideRenewFreshLogin(t *testing.T) {
 	acc := &Account{
 		RenewResult:    "needs_login",
 		RenewAttemptAt: caRFC(-3 * time.Hour),
-		RenewFailAt:   caRFC(-3 * time.Hour),
+		RenewFailAt:    caRFC(-3 * time.Hour),
 		SavedAt:        caRFC(-10 * time.Minute),
 		TicketDeadline: caRFC(48 * time.Hour),
 		TicketSource:   "cookie",

@@ -341,12 +341,19 @@ func itoa(n int) string { return strconv.Itoa(n) }
 //
 // ⚠️ 不包含"ticket_deadline 为空"：那是**会话级票据**的正常状态（R1.1.3），
 // 把它当成需人工会导致"会话级账号永远显示要重新登录"。
+//
+// ⚠️ 1/2 只是**上一次尝试的结论**，不是账号的固有属性：用户重新登录成功后
+// SavedAt 会晚于结论时刻，此时旧结论必须作废。否则 needs_manual=true 而
+// can_auto_renew=true（同一份 JSON 里两个字段互相打脸），面板会一直劝用户
+// 重扫一个其实还能用的号。这与 codearts.CanAutoRenew 的口径必须一致。
 func codeartsNeedsManual(a *codearts.Account) bool {
 	if a == nil {
 		return false
 	}
-	if a.ProbeState == "login_dead" || a.RenewResult == "needs_login" {
-		return true
+	if !a.HasFreshLogin() {
+		if a.ProbeState == "login_dead" || a.RenewResult == "needs_login" {
+			return true
+		}
 	}
 	if strings.TrimSpace(a.TicketDeadline) == "" {
 		return false

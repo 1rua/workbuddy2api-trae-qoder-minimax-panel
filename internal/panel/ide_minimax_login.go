@@ -68,14 +68,14 @@ func (p *Panel) minimaxLoginStart(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("panel: 发起 MiniMax 设备码授权 region=%s（user_code=%s）", region, sess.UserCode)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                      true,
-		"state":                   sess.State,
-		"region":                  region,
-		"user_code":               sess.UserCode,
-		"verification_uri":        sess.VerifyURI,
+		"ok":                        true,
+		"state":                     sess.State,
+		"region":                    region,
+		"user_code":                 sess.UserCode,
+		"verification_uri":          sess.VerifyURI,
 		"verification_uri_complete": sess.VerifyURICComplete,
-		"interval":                sess.Interval,
-		"expires_in":              int(time.Until(sess.ExpiresAt).Seconds()),
+		"interval":                  sess.Interval,
+		"expires_in":                int(time.Until(sess.ExpiresAt).Seconds()),
 	})
 }
 
@@ -129,13 +129,13 @@ func (p *Panel) minimaxLoginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("panel: MiniMax 浏览器登录成功：%s（%s）· %s", acc.Label, sess.Region, checkinMsg)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"done":     true,
-			"id":       acc.ID,
-			"label":    acc.Label,
-			"added":    added,
-			"region":   sess.Region,
-			"msg":      fmt.Sprintf("已%s：%s", map[bool]string{true: "添加", false: "更新"}[added], acc.Label),
-			"checkin":  checkinMsg,
+			"done":    true,
+			"id":      acc.ID,
+			"label":   acc.Label,
+			"added":   added,
+			"region":  sess.Region,
+			"msg":     fmt.Sprintf("已%s：%s", map[bool]string{true: "添加", false: "更新"}[added], acc.Label),
+			"checkin": checkinMsg,
 		})
 	case minimax.DeviceDenied, minimax.DeviceExpired:
 		p.mmLoginMu.Lock()

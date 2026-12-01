@@ -1,5 +1,37 @@
 # 变更日志
 
+## 2026-12-01（v1.15.16-panel）
+
+### 暴露面告警 + Trae 续期退避 + CodeArts/豆包可操作状态
+
+**面板暴露面告警**：`/panel/api/overview` 新增 `security{listen,lan_exposed,api_key_empty,level,warning}`；
+启动日志在「监听所有网卡」时打 WARN（未设 api_key 时升级为高危文案）；面板顶部新增可关闭的
+安全提示条。只提示不自动收紧——自动改监听地址会把用户锁在面板外。判定口径：host 为空 /
+`0.0.0.0` / `::` 才算全网卡暴露。
+
+**CodeArts 状态可操作 + 并发修复**：
+- 并行查「活动 / 积分」时改为各自操作账号克隆，结束后统一 `MergeCookiesFrom` 串行合并
+  （以前两个 goroutine 同时 append/改 `Cookies`，会丢票串票，`-race` 直接报）；
+- 新增 `ResetDeadConclusions`：重新登录（SavedAt 变新）后清掉 `ProbeState=login_dead` /
+  `RenewResult=needs_login` 这类**旧凭据**的死结论，不再出现「needs_manual=true 而
+  can_auto_renew=true」自相矛盾、一直劝用户重扫的问题；
+- 账号项新增 `action`（relogin/retry）与 `action_hint`、`last_error`：区分「会话真失效」
+  与「DNS/网络抖动」，后者不再被误判成需要扫码。
+
+**豆包状态可操作 + Cookie 提取修复**：
+- 提取客户端 Cookies 时连 `-wal` / `-shm` 边车一起拷：Chromium 是 WAL 模式，只拷主库
+  会拿到 checkpoint 前的旧快照，用户刚登录完却提取不到新 sessionid；
+- 签到结果新增 `action` / `action_hint` / `region_blocked` / `egress_ip` / `region`：
+  境外出口给 set_proxy、登录失效给 relogin、可恢复失败给 retry，不再只甩一句
+  「出口地区不支持」让用户猜。
+
+**Trae 续期退避**：被上游拒绝（4014）的账号，refresh_token 换出来的仍是废票、浏览器通道也
+换不出有效凭证。此前每小时巡检都盲试一遍（无 refresh_token 的还要起一次 30s+ 无头浏览器）。
+现在续期前查「已确认需重新登录」标记（进程内、TTL 6h），命中直接跳过；续期成功后立刻用新
+JWT 打一次 status 验证，仍被拒则标记并如实报「需重新登录」，不再弹「续期成功」。手动续期
+（force）可越过退避。
+
+
 ## 2026-12-01（v1.15.15-panel）
 
 ### Trae 凭证被吊销的可观测性 + 切号安全护栏

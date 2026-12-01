@@ -19,6 +19,8 @@ var caItemFields = []string{
 	"probe_state", "probe_msg", "probe_at",
 	"expires_known_count", "session_cookie_count",
 	"can_auto_renew", "needs_manual",
+	// 「下一步该干嘛」——面板/前端只认这两个字段，不再自己解析文案。
+	"action", "action_hint",
 }
 
 // TestCodeartsAccountItemBaseFields 账号项必须返回契约里的**全部**字段。
@@ -122,6 +124,51 @@ func TestCodeartsNeedsManual(t *testing.T) {
 		if got := codeartsNeedsManual(c.a); got != c.want {
 			t.Errorf("%s: needs_manual = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestCodeartsNeedsManualFreshLogin 重新登录成功后，旧的「会话已死」结论必须作废。
+//
+// 否则 needs_manual=true 而 can_auto_renew=true —— 同一份 JSON 里两个字段互相
+// 打脸，面板会一直劝用户重扫一个其实还能用的号（2026-11-04 实测故障）。
+func TestCodeartsNeedsManualFreshLogin(t *testing.T) {
+	old := time.Now().Add(-2 * time.Hour).Format(time.RFC3339)
+	a := &codearts.Account{
+		ProbeState: "login_dead", ProbeAt: old,
+		RenewResult: "needs_login", RenewFailAt: old,
+		SavedAt: time.Now().Format(time.RFC3339), // 用户刚重新登录过
+	}
+	if codeartsNeedsManual(a) {
+		t.Fatal("SavedAt 晚于结论时刻时 needs_manual 必须为 false（结论已作废）")
+	}
+	if !codearts.CanAutoRenew(a) {
+		t.Fatal("同一份数据里 can_auto_renew 必须同步为 true，否则两个字段自相矛盾")
+	}
+	item := codeartsAccountItemBase(a)
+	if item["action"] != "" || item["action_hint"] != "" {
+		t.Fatalf("不需要人工登录时不得给 relogin 动作：%v / %v", item["action"], item["action_hint"])
+	}
+}
+
+// TestCodeartsAccountItemReloginAction 需要人工登录时必须给出可操作的 action。
+func TestCodeartsAccountItemReloginAction(t *testing.T) {
+	t.Setenv("IDEAUTH_POOL_DIR", t.TempDir())
+	acc := &codearts.Account{
+		ID: "ca-dead", Label: "CodeArts dead",
+		ProbeState: "login_dead", ProbeMsg: "注入后仍停在 authui/login.html",
+		RenewResult:  "needs_login",
+		RenewFailMsg: "票据换不回会话（停在 authui/login.html）",
+	}
+	item := codeartsAccountItemBase(acc)
+	if item["needs_manual"] != true {
+		t.Fatalf("login_dead 应需人工，实际 %v", item["needs_manual"])
+	}
+	if item["action"] != "relogin" {
+		t.Fatalf("action 应为 relogin，实际 %v", item["action"])
+	}
+	hint, _ := item["action_hint"].(string)
+	if !contains(hint, "登录并签到") || !contains(hint, "7 小时") {
+		t.Fatalf("action_hint 必须说明点哪里 + 为什么会失效：%q", hint)
 	}
 }
 

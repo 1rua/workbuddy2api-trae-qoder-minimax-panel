@@ -120,24 +120,23 @@ func (p *Panel) doubaoAddExtract(w http.ResponseWriter, r *http.Request) {
 }
 
 // extractDoubaoCookies 拷贝 Cookie 库到临时文件再解密（原件可能被锁/正在写）。
+//
+// 必须连 WAL 边车一起拷：Chromium 的 Cookies 库跑在 WAL 模式，只拷主库会拿到
+// checkpoint 之前的旧快照 —— 用户刚登录完，提取到的还是没有新 sessionid 的那版
+// （豆包客户端 Cookie 有效期到 12-07，主库却是旧的 ⇒ 面板误报「未登录」）。
 func extractDoubaoCookies() (map[string]string, error) {
 	src := doubao.ClientCookiesDB()
-	raw, err := os.ReadFile(src)
-	if err != nil {
-		return nil, fmt.Errorf("读取 Cookie 库失败（客户端可能未退出）: %w", err)
-	}
 	tmp, err := os.CreateTemp("", "doubao-cookies-*.db")
 	if err != nil {
 		return nil, err
 	}
 	name := tmp.Name()
+	tmp.Close()
 	defer os.Remove(name)
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, err
+	defer os.Remove(name + "-wal")
+	defer os.Remove(name + "-shm")
+	if err := doubao.CopyCookiesDB(src, name); err != nil {
+		return nil, fmt.Errorf("读取 Cookie 库失败（客户端可能未退出）: %w", err)
 	}
 	return doubao.ExtractFromCookiesDB(name)
 }
@@ -211,12 +210,80 @@ func (p *Panel) doubaoRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 // doubaoCheckinResult 单账号签到结果。
+//
+// Action / ActionHint 是给「下一步该干嘛」用的稳定字段（前端可以只认它，
+// 不必自己解析 msg 文案）；失败时**必须**有值，否则用户只能看到一句
+// 「出口地区不支持」而不知道该点什么。
 type doubaoCheckinResult struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
-	Phase  string `json:"phase"` // claimed / already / claimable / login_required / error / unknown
+	Phase  string `json:"phase"` // claimed / already / claimable / login_required / region_blocked / no_cookie / error / unknown
 	Msg    string `json:"msg"`
 	Sample string `json:"sample,omitempty"`
+	// Action 固定枚举：set_proxy（出口不对）/ relogin（登录态失效）/ retry（可恢复失败）/ ""。
+	Action     string `json:"action,omitempty"`
+	ActionHint string `json:"action_hint,omitempty"`
+	// RegionBlocked 当前出口在境外（豆包签到仅对中国大陆开放）。
+	RegionBlocked bool `json:"region_blocked,omitempty"`
+	// EgressIP / Region 出口 IP 与地区（预检成功时才有值）。
+	EgressIP string `json:"egress_ip,omitempty"`
+	Region   string `json:"region,omitempty"`
+	// UpstreamPhase 上游结论被本地记录覆盖前的原始 phase（只读扫描时用）。
+	UpstreamPhase string `json:"upstream_phase,omitempty"`
+}
+
+// 失败提示文案（面板/日志共用，改文案只改这里）。
+const (
+	doubaoRegionActionHint  = "当前出口在境外，豆包签到需要国内出口；请在设置里给豆包配置国内代理后重试"
+	doubaoReloginActionHint = "登录态已失效，请在豆包客户端重新登录后点『从客户端提取当前账号』；" +
+		"或粘贴新的 sessionid Cookie"
+	doubaoRetryActionHint = "上游暂时不可用（页面未加载完/接口异常），稍后重试即可；" +
+		"连续失败请先在客户端确认账号还能正常打开豆包"
+	// doubaoPageWait 活动页最长等待时间（渐进水合：签到卡片晚于静态壳出现）。
+	doubaoPageWait = 60 * time.Second
+)
+
+// doubaoDecorate 把 phase/出口信息翻译成 action + action_hint。
+//
+// 只有「用户能做点什么」的失败才给 action：环境问题给 set_proxy、登录失效给
+// relogin、可恢复失败给 retry；未知/成功一律留空（不编动作）。
+func doubaoDecorate(res *doubaoCheckinResult, eg *doubaoEgress) {
+	if res == nil {
+		return
+	}
+	if eg != nil && eg.OK {
+		res.EgressIP, res.Region = eg.IP, eg.Region
+	}
+	switch res.Phase {
+	case "region_blocked":
+		res.RegionBlocked = true
+		res.Action, res.ActionHint = "set_proxy", doubaoRegionActionHint
+	case "login_required":
+		res.Action, res.ActionHint = "relogin", doubaoReloginActionHint
+	case "error":
+		res.Action, res.ActionHint = "retry", doubaoRetryActionHint
+	}
+}
+
+// fail 只填 phase/msg（保持 Egress 等已有字段不丢）。
+func (res doubaoRunOutcome) fail(phase, msg string) doubaoRunOutcome {
+	res.Phase, res.Msg = phase, msg
+	return res
+}
+
+// done 填 phase/msg/sample。
+func (res doubaoRunOutcome) done(phase, msg, sample string) doubaoRunOutcome {
+	res.Phase, res.Msg, res.Sample = phase, msg, sample
+	return res
+}
+
+// doubaoRunOutcome 一次 CDP 签到/扫描的原始结论（含出口预检快照）。
+type doubaoRunOutcome struct {
+	Phase  string
+	Msg    string
+	Sample string
+	// Egress 出口预检结果（nil = 没跑预检）。
+	Egress *doubaoEgress
 }
 
 // doubaoCheckin 签到（CDP 通道，并发 2 —— 每号一个无头浏览器会话）。
@@ -241,17 +308,28 @@ func (p *Panel) doubaoCheckin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var accs []*doubao.Account
+	// 没有 sessionid 的账号不静默丢弃：给一行明确结论，否则用户点了「签到」
+	// 看到「本次签到 0 个」却不知道为什么。
+	var skipped []doubaoCheckinResult
 	for _, a := range pool.Accounts {
-		if a == nil || a.SessionID == "" {
+		if a == nil {
 			continue
 		}
 		if len(want) > 0 && !want[a.ID] {
+			continue
+		}
+		if a.SessionID == "" {
+			res := doubaoCheckinResult{ID: a.ID, Label: a.Label, Phase: "no_cookie",
+				Msg: "这个账号没有 sessionid（Cookie 不完整），请「从客户端提取」或重新粘贴 Cookie"}
+			doubaoDecorate(&res, nil)
+			skipped = append(skipped, res)
 			continue
 		}
 		accs = append(accs, a)
 	}
 	out := make([]doubaoCheckinResult, len(accs))
 	claimed, already, failed := 0, 0, 0
+	failed += len(skipped)
 	var mu sync.Mutex
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
@@ -281,19 +359,54 @@ func (p *Panel) doubaoCheckin(w http.ResponseWriter, r *http.Request) {
 		}(i, a)
 	}
 	wg.Wait()
-	msg := fmt.Sprintf("本次签到 %d 个 · 今日已领 %d 个 · 失败 %d 个", claimed, already, failed)
-	writeJSON(w, http.StatusOK, map[string]any{
+	if len(skipped) > 0 {
+		out = append(out, skipped...)
+	}
+	fields := map[string]any{
 		"ok": true, "results": out,
 		"claimed_accounts": claimed, "already_accounts": already, "failed_accounts": failed,
-		"msg": msg,
-	})
+	}
+	// 整批都卡在出口地区时，把出口信息与下一步动作提到**顶层**：
+	// 前端按 results 逐条渲染之外，也就能一句话说清「去配代理」。
+	if eg, action, hint := doubaoBatchBlock(out, doubaoProbeEgress()); action != "" {
+		if eg != nil {
+			fields["egress_ip"], fields["region"] = eg.IP, eg.Region
+		}
+		fields["region_blocked"] = true
+		fields["action"], fields["action_hint"] = action, hint
+	}
+	msg := fmt.Sprintf("本次签到 %d 个 · 今日已领 %d 个 · 失败 %d 个", claimed, already, failed)
+	fields["msg"] = msg
+	writeJSON(w, http.StatusOK, fields)
+}
+
+// doubaoBatchBlock 整批结果是否都因「出口地区」被拦（是则返回出口快照与动作）。
+//
+// 只要有一条不是 region_blocked 就返回 action=""：部分被拦属于个别账号问题，
+// 用顶层字段提示「去配代理」会误导。
+func doubaoBatchBlock(results []doubaoCheckinResult, eg *doubaoEgress) (*doubaoEgress, string, string) {
+	if len(results) == 0 {
+		return nil, "", ""
+	}
+	action, hint := "", ""
+	for _, r := range results {
+		if r.Phase != "region_blocked" {
+			return nil, "", ""
+		}
+		action, hint = r.Action, r.ActionHint
+	}
+	if eg == nil || !eg.OK {
+		eg = nil
+	}
+	return eg, action, hint
 }
 
 // doubaoSigninOne 对单个账号跑一次 CDP 签到（点击通道）。
 func (p *Panel) doubaoSigninOne(a *doubao.Account) doubaoCheckinResult {
 	res := doubaoCheckinResult{ID: a.ID, Label: a.Label}
-	phase, msg, sample := doubaoRunInBrowser(a.Cookies, true, traeBrowserBaseDir(p))
-	res.Phase, res.Msg, res.Sample = phase, msg, sample
+	out := doubaoRunInBrowser(a.Cookies, true, traeBrowserBaseDir(p))
+	res.Phase, res.Msg, res.Sample = out.Phase, out.Msg, out.Sample
+	doubaoDecorate(&res, out.Egress)
 	return res
 }
 
@@ -306,7 +419,7 @@ func (p *Panel) doubaoStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	var accs []*doubao.Account
 	for _, a := range pool.Accounts {
-		if a == nil || a.SessionID == "" {
+		if a == nil {
 			continue
 		}
 		accs = append(accs, a)
@@ -320,12 +433,25 @@ func (p *Panel) doubaoStatus(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			phase, msg, sample := doubaoRunInBrowser(a.Cookies, false, traeBrowserBaseDir(p))
-			res := doubaoCheckinResult{ID: a.ID, Label: a.Label, Phase: phase, Msg: msg, Sample: sample}
-			if ideauth.CheckinRecordTrusted("doubao", a.ID) && (phase == "unknown" || phase == "error") {
-				res.Phase = "already"
-				res.Msg = "上游扫描未确认（" + msg + "）；本地记录今日已签"
+			// 没有 sessionid 的账号也要给出一行结论：静默跳过会让用户以为
+			// 「号池里根本没这个号」（错误被吞）。
+			if a.SessionID == "" && len(a.Cookies) == 0 {
+				res := doubaoCheckinResult{ID: a.ID, Label: a.Label, Phase: "no_cookie",
+					Msg: "这个账号没有可用 Cookie，无法核实签到状态"}
+				doubaoDecorate(&res, nil)
+				out[i] = res
+				return
 			}
+			run := doubaoRunInBrowser(a.Cookies, false, traeBrowserBaseDir(p))
+			res := doubaoCheckinResult{ID: a.ID, Label: a.Label, Phase: run.Phase, Msg: run.Msg, Sample: run.Sample}
+			if ideauth.CheckinRecordTrusted("doubao", a.ID) && (run.Phase == "unknown" || run.Phase == "error") {
+				// 本地记录只能证明「签过」，不能盖掉上游的硬性阻塞结论：
+				// 出口地区不支持时把它改写成 already，用户就再也看不到真正的原因了。
+				res.UpstreamPhase = run.Phase
+				res.Phase = "already"
+				res.Msg = "上游扫描未确认（" + run.Msg + "）；本地记录今日已签"
+			}
+			doubaoDecorate(&res, run.Egress)
 			out[i] = res
 		}(i, a)
 	}
@@ -335,28 +461,38 @@ func (p *Panel) doubaoStatus(w http.ResponseWriter, r *http.Request) {
 
 // doubaoRunInBrowser CDP 主流程：注入 Cookie + 客户端 UA → 打开活动页 →
 // （可选）点签到按钮 → 读取页面状态。全程无窗口，约 15-40 秒。
-func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string) (phase, msg, sample string) {
+func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string) doubaoRunOutcome {
+	res := doubaoRunOutcome{}
 	// 出口地区预检（2 分钟缓存）：豆包签到活动仅对中国大陆开放，出口在海外时
 	// 活动页必回「该页面暂时不可用」/campaign not found。提前秒回明确原因，
 	// 不再为每个账号白启动一次无头浏览器干等 60 秒（一键签到慢的主因之一）。
-	if eg := doubaoProbeEgress(); eg.OK && !eg.Mainland {
-		return "region_blocked", "出口地区不支持：当前出口 " + eg.IP + "（" + eg.Region +
-			"）——豆包签到活动仅对中国大陆开放，请把代理/出口切到中国大陆后重试", ""
+	eg := doubaoProbeEgress()
+	res.Egress = eg
+	if eg.OK && !eg.Mainland {
+		res.Phase = "region_blocked"
+		res.Msg = "出口地区不支持：当前出口 " + eg.IP + "（" + eg.Region +
+			"）——豆包签到活动仅对中国大陆开放，请把代理/出口切到中国大陆后重试"
+		return res
 	}
 	chrome, err := findChrome()
 	if err != nil {
-		return "error", "未找到 Chrome / Edge：" + err.Error(), ""
+		return res.fail("error", "未找到 Chrome / Edge："+err.Error())
 	}
 	port, err := freePort(traeBrowserPorts)
 	if err != nil {
-		return "error", "无可用调试端口: " + err.Error(), ""
+		return res.fail("error", "无可用调试端口: "+err.Error())
 	}
-	dir := filepath.Join(traeBrowserBaseDir(nil), "doubao-browser", "tmp-"+time.Now().Format("20060102-150405"))
+	// profile 必须落在调用方给的 baseDir 下（与 doubao_capture.json 同一棵树）；
+	// 传 nil 会让 profile 跑到系统临时目录，panel 配置的数据目录被静默忽略。
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = traeBrowserBaseDir(nil)
+	}
+	dir := filepath.Join(baseDir, "doubao-browser", "tmp-"+time.Now().Format("20060102-150405"))
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "error", "创建浏览器目录失败: " + err.Error(), ""
+		return res.fail("error", "创建浏览器目录失败: "+err.Error())
 	}
 	defer os.RemoveAll(dir)
 	// 端口分配必须串行：freePort 是「探测后关闭」的 TOCTOU——两个并发会话可能
@@ -372,7 +508,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	)
 	if err := cmd.Start(); err != nil {
 		doubaoPortMu.Unlock()
-		return "error", "启动无头浏览器失败: " + err.Error(), ""
+		return res.fail("error", "启动无头浏览器失败: "+err.Error())
 	}
 	for i := 0; i < 25; i++ {
 		if c, derr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); derr == nil {
@@ -410,11 +546,11 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 		}
 	}
 	if wsURL == "" {
-		return "error", "浏览器调试端口未就绪", ""
+		return res.fail("error", "浏览器调试端口未就绪")
 	}
 	ws, err := wsDial(wsURL, 5*time.Second)
 	if err != nil {
-		return "error", "CDP 连接失败: " + err.Error(), ""
+		return res.fail("error", "CDP 连接失败: "+err.Error())
 	}
 	defer ws.Close()
 
@@ -422,7 +558,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	_, _ = doubaoCDPCall(ws, 1, "Emulation.setUserAgentOverride",
 		map[string]any{"userAgent": doubao.ClientUA}, 5*time.Second)
 	if _, err := doubaoCDPCall(ws, 2, "Network.enable", map[string]any{}, 5*time.Second); err != nil {
-		return "error", "Network.enable 失败: " + err.Error(), ""
+		return res.fail("error", "Network.enable 失败: "+err.Error())
 	}
 	// 注入 Cookie（domain 统一 .doubao.com；核心是 sessionid/sessionid_ss）。
 	nSet := 0
@@ -440,7 +576,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 		}
 	}
 	if nSet == 0 {
-		return "error", "Cookie 注入失败", ""
+		return res.fail("error", "Cookie 注入失败")
 	}
 	_, _ = doubaoCDPCall(ws, 200, "Page.enable", map[string]any{}, 5*time.Second)
 	// 在文档创建前注入 fetch/XHR 日志钩子：页面自己会调 landing/get（含
@@ -450,14 +586,14 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 		"source": doubaoNetLogJS,
 	}, 5*time.Second)
 	if _, err := doubaoCDPCall(ws, 201, "Page.navigate", map[string]any{"url": doubao.ActivityURL}, 15*time.Second); err != nil {
-		return "error", "打开活动页失败: " + err.Error(), ""
+		return res.fail("error", "打开活动页失败: "+err.Error())
 	}
 	// 等页面就绪。注意豆包活动页是渐进水合：静态壳先带出「立即领取」文案，
 	// 签到卡片（每日签到 / 累计获得额度）后到 —— 只认「卡片出现」为就绪信号，
-	// 孤立按钮最多多等 12 秒（防止对未挂载的壳点空）。最长 60 秒。
+	// 孤立按钮最多多等 12 秒（防止对未挂载的壳点空）。最长 doubaoPageWait。
 	var last doubaoScanState
 	started := time.Now()
-	deadline = time.Now().Add(60 * time.Second)
+	deadline = time.Now().Add(doubaoPageWait)
 	for time.Now().Before(deadline) {
 		time.Sleep(2 * time.Second)
 		st, err := doubaoScanPage(ws, 300)
@@ -466,9 +602,9 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 			// 活动页明确说「暂时不可用」（v3/detail 回 campaign not found）：
 			// 这是终态——继续等满 60 秒也不会变好，立即退出并给出明确原因。
 			if st.Ready && strings.Contains(st.Sample, "该页面暂时不可用") {
-				return "unknown", "豆包活动页提示「该页面暂时不可用」" + doubaoEgressHint() +
-					"——通常是出口地区不被支持（豆包活动仅对中国大陆开放）或活动已下线，无需重试等待",
-					sampleOf(last.Sample)
+				msg := "豆包活动页提示「该页面暂时不可用」" + doubaoEgressHint() +
+					"——通常是出口地区不被支持（豆包活动仅对中国大陆开放）或活动已下线，无需重试等待"
+				return res.done("unknown", msg, sampleOf(last.Sample))
 			}
 			if st.Ready && (st.Already || st.Success || st.Login || st.Card != "" ||
 				(st.Btn != "" && time.Since(started) > 12*time.Second)) {
@@ -477,10 +613,12 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 		}
 	}
 	if !last.Ready {
-		return "error", "活动页 45 秒内未加载完成", sampleOf(last.Sample)
+		// 文案里的秒数必须与上面的等待时长一致（旧实现写死「45 秒」，实际等 60 秒）。
+		return res.done("error", fmt.Sprintf("活动页 %d 秒内未加载完成", int(doubaoPageWait/time.Second)),
+			sampleOf(last.Sample))
 	}
 	if last.Login {
-		return "login_required", "登录态已失效（活动页要求登录），请重新提取或更新 Cookie", sampleOf(last.Sample)
+		return res.done("login_required", "登录态已失效（活动页要求登录），请重新提取或更新 Cookie", sampleOf(last.Sample))
 	}
 	// 诊断：把页面全部请求捕获落盘（data/doubao_capture.json），定位签到状态字段来源。
 	if rows := doubaoNetResults(ws, 315); len(rows) > 0 {
@@ -493,10 +631,10 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	landingPhase, landingDetail, landingOK := doubaoPageStatusFetch(ws, 310)
 	if landingOK {
 		if landingPhase == "claimed" || landingPhase == "already" {
-			return landingPhase, withTasks(landingDetail, doubaoTasksIf(doClick, ws)), sampleOf(last.Sample)
+			return res.done(landingPhase, withTasks(landingDetail, doubaoTasksIf(doClick, ws)), sampleOf(last.Sample))
 		}
 		if !doClick && landingPhase == "claimable" {
-			return "claimable", "今日可领取（" + landingDetail + "）", sampleOf(last.Sample)
+			return res.done("claimable", "今日可领取（"+landingDetail+"）", sampleOf(last.Sample))
 		}
 	}
 	if ph, det, ok := doubaoParseNet(doubaoNetResults(ws, 300)); ok {
@@ -505,17 +643,17 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 			//
 			// ⚠️ 只在**点击通道**（doClick=true，即真正的签到流程）里领：
 			// doubaoStatus 是只读扫描，不该去动页面上的按钮。
-			return ph, withTasks(det, doubaoTasksIf(doClick, ws)), sampleOf(last.Sample)
+			return res.done(ph, withTasks(det, doubaoTasksIf(doClick, ws)), sampleOf(last.Sample))
 		}
 		if !doClick && ph == "claimable" {
-			return "claimable", "今日可领取（" + det + "）", sampleOf(last.Sample)
+			return res.done("claimable", "今日可领取（"+det+"）", sampleOf(last.Sample))
 		}
 	}
 	if !doClick {
 		// 只查状态
 		switch {
 		case last.Success || last.Already || last.cardCheckedIn():
-			return "already", "今日已签到", sampleOf(last.Sample)
+			return res.done("already", "今日已签到", sampleOf(last.Sample))
 		case last.Btn != "":
 			hint := ""
 			for _, r := range doubaoNetResults(ws, 310) {
@@ -527,17 +665,17 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 					hint += "[" + r.URL[:min(70, len(r.URL))] + "] " + b + " ;; "
 				}
 			}
-			return "claimable", "今日可领取（检测到按钮：" + last.Btn + "）", hint[:min(len(hint), 6000)]
+			return res.done("claimable", "今日可领取（检测到按钮："+last.Btn+"）", hint[:min(len(hint), 6000)])
 		default:
-			return "unknown", "未识别到签到卡片（页面可能改版）" + landingHint(landingDetail), sampleOf(last.Sample)
+			return res.done("unknown", "未识别到签到卡片（页面可能改版）"+landingHint(landingDetail), sampleOf(last.Sample))
 		}
 	}
 	// 点击签到
 	if last.cardCheckedIn() {
-		return "already", "今日已签到（签到卡片已显示已签状态）", sampleOf(last.Sample)
+		return res.done("already", "今日已签到（签到卡片已显示已签状态）", sampleOf(last.Sample))
 	}
 	if last.Btn == "" && !last.Already {
-		return "unknown", "页面上没有可点的签到按钮" + landingHint(landingDetail), sampleOf(last.Sample)
+		return res.done("unknown", "页面上没有可点的签到按钮"+landingHint(landingDetail), sampleOf(last.Sample))
 	}
 	if last.Btn != "" {
 		clicked := ""
@@ -548,7 +686,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 				if st, serr := doubaoScanPage(ws, 600); serr == nil {
 					last = st
 					if last.cardCheckedIn() {
-						return "already", "今日已签到（重扫后确认）", sampleOf(last.Sample)
+						return res.done("already", "今日已签到（重扫后确认）", sampleOf(last.Sample))
 					}
 				}
 			}
@@ -562,7 +700,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 			clicked = text
 		}
 		if clicked == "" {
-			return "unknown", "点击签到按钮失败｜候选: " + strings.Join(last.Cands, " ;; "), sampleOf(last.Sample)
+			return res.done("unknown", "点击签到按钮失败｜候选: "+strings.Join(last.Cands, " ;; "), sampleOf(last.Sample))
 		}
 		// 等结果弹窗/文案（最多 15 秒）。点击后的「今日已领取」是明确信号
 		//（刚点过签到按钮，该文案只可能来自签到本身）；点击前的扫描则保持
@@ -572,24 +710,24 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 			time.Sleep(1500 * time.Millisecond)
 			// 点击后优先读 checkin 接口响应（权威）。
 			if ph, det, ok := doubaoParseNet(doubaoNetResults(ws, 500)); ok && ph != "claimable" {
-				return ph, withTasks(det+"（点击后接口确认）", doubaoClaimTasks(ws)), sampleOf(last.Sample)
+				return res.done(ph, withTasks(det+"（点击后接口确认）", doubaoClaimTasks(ws)), sampleOf(last.Sample))
 			}
 			st2, err := doubaoScanPage(ws, 500)
 			if err == nil {
 				if st2.Success {
-					return "claimed", withTasks("签到成功", doubaoClaimTasks(ws)), sampleOf(st2.Sample)
+					return res.done("claimed", withTasks("签到成功", doubaoClaimTasks(ws)), sampleOf(st2.Sample))
 				}
 				bodyAlready := st2.Already || st2.cardCheckedIn() ||
 					strings.Contains(st2.Sample, "今日已领取") || strings.Contains(st2.Sample, "明日再来")
 				if bodyAlready {
-					return "already", withTasks("今日已签到（点击后页面显示已签）", doubaoClaimTasks(ws)), sampleOf(st2.Sample)
+					return res.done("already", withTasks("今日已签到（点击后页面显示已签）", doubaoClaimTasks(ws)), sampleOf(st2.Sample))
 				}
 			}
 		}
-		return "unknown", "已点击「" + clicked + "」但未确认结果，请手动核对", sampleOf(last.Sample + " ｜ 候选: " + strings.Join(last.Cands, " ;; "))
+		return res.done("unknown", "已点击「"+clicked+"」但未确认结果，请手动核对", sampleOf(last.Sample+" ｜ 候选: "+strings.Join(last.Cands, " ;; ")))
 	}
 	// 扫描时就是已签状态
-	return "already", "今日已签到", sampleOf(last.Sample)
+	return res.done("already", "今日已签到", sampleOf(last.Sample))
 }
 
 // doubaoNetLogJS 文档创建前注入：记录页面自身发起的 checkin/campaign 请求与响应。
@@ -963,12 +1101,34 @@ func doubaoProbeEgress() *doubaoEgress {
 	}
 	if e.IP != "" && e.Region != "" {
 		e.OK = true
-		// 大陆口径：国家为「中国」且不在港澳台（港澳台出口豆包同样不放行）。
-		country := strings.TrimSpace(strings.SplitN(e.Region, " ", 2)[0])
-		e.Mainland = country == "中国" || country == "CN"
+		e.Mainland = mainlandRegion(e.Region)
 	}
 	doubaoEgressCached, doubaoEgressAt = e, time.Now()
 	return e
+}
+
+// mainlandRegion 判断 ipip.net 的地区串（「中国 广东 深圳」）是不是**中国大陆**出口。
+//
+// 港澳台必须判成"非大陆"：豆包活动页对港澳台出口同样回「该页面暂时不可用」，
+// 只比较国家字段「中国」会把「中国 香港 九龙」当成大陆 → 预检放过 → 白起一个
+// 无头浏览器干等 60 秒，最后还是失败（用户看到的就是"签到卡住不动"）。
+func mainlandRegion(region string) bool {
+	fields := strings.Fields(strings.TrimSpace(region))
+	if len(fields) == 0 {
+		return false
+	}
+	if country := fields[0]; country != "中国" && !strings.EqualFold(country, "CN") {
+		return false
+	}
+	// 省级字段里出现港澳台 → 不算大陆（含"中国香港"这种连写形态）。
+	joined := strings.Join(fields, " ")
+	for _, s := range []string{"香港", "澳门", "澳門", "台湾", "臺灣", "台北", "新北", "桃园",
+		"台中", "台南", "高雄", "基隆", "新竹", "九龙", "新界", "Macau", "Hong Kong", "Taiwan"} {
+		if strings.Contains(joined, s) {
+			return false
+		}
+	}
+	return true
 }
 
 // doubaoEgressHint 出口地区附注（预检成功时附在诊断文案后）。

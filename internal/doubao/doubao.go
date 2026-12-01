@@ -236,6 +236,42 @@ func HasClient() bool {
 	return err == nil
 }
 
+// cookieDBSidecars SQLite 的 WAL 边车文件后缀。
+//
+// Chromium 系的 Cookies 库跑在 WAL 模式：新写入的 Cookie 先落在 `Cookies-wal`，
+// 只有 checkpoint 之后才并回主库。**只拷主库**会拿到 checkpoint 之前的旧快照 ——
+// 用户刚在客户端里登录完，面板提取到的却还是没有新 sessionid 的那一版
+// （2026-12 实测：客户端里登录有效到 12-07，提取出来却报未登录）。
+var cookieDBSidecars = []string{"-wal", "-shm"}
+
+// CopyCookiesDB 把 Cookie 库**连同 WAL/SHM 边车**一起拷到 dst。
+//
+// 只拷贝主库是不够的（见 cookieDBSidecars）。边车不存在是正常情况
+// （已 checkpoint 或库还没写过），不报错。边车必须与主库同名同目录，
+// SQLite 才会在打开 dst 时把它当成同一个库的日志。
+func CopyCookiesDB(src, dst string) error {
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst, raw, 0o600); err != nil {
+		return err
+	}
+	for _, suffix := range cookieDBSidecars {
+		side, serr := os.ReadFile(src + suffix)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				continue
+			}
+			return serr
+		}
+		if werr := os.WriteFile(dst+suffix, side, 0o600); werr != nil {
+			return werr
+		}
+	}
+	return nil
+}
+
 func tail(s string, n int) string {
 	if len(s) <= n {
 		return s

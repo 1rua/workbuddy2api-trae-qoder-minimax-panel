@@ -15,6 +15,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -38,9 +39,111 @@ const (
 	traeRefreshInterval = 1 * time.Hour
 )
 
+const (
+	// traeNeedsLoginTTL 「已确认需重新登录」账号的退避时长。
+	//
+	// 为什么需要退避：上游以 4014 拒绝过的账号（登录态被吊销/快照过期），
+	// refresh_token 换出来的仍是一张被拒的 JWT，浏览器通道也换不出有效凭证。
+	// 以前每小时巡检都盲试一遍（没有 refresh_token 的还要起一次 30s+ 的无头浏览器），
+	// 日志刷屏、机器白忙。确认过就记住 6 小时，期间不再发任何上游请求；
+	// 到期后允许再试一次（用户可能自己重登了、或上游恢复了）。
+	traeNeedsLoginTTL = 6 * time.Hour
+)
+
 // traeRefreshMu 串行化续期：浏览器通道一次只能占一个 profile / 调试端口，
 // 并发跑会互相抢端口。签到用的是另一把锁（traeMu），两者互不阻塞。
 var traeRefreshMu sync.Mutex
+
+// traeNeedsLoginMu/traeNeedsLoginAt 进程内「该账号需重新登录」标记表。
+// value 是**退避截止时刻**（写入时刻 + TTL），过期即视为未标记。
+// 只放内存：重启后重新探一轮是可接受的（进程重启本来就少）。
+var (
+	traeNeedsLoginMu sync.Mutex
+	traeNeedsLoginAt = map[string]time.Time{}
+)
+
+// traeMarkNeedsLogin 标记某账号「需重新登录」，ttl 内不再自动续期。
+// ttl<=0 时用默认 traeNeedsLoginTTL（测试会显式传短 TTL）。
+func traeMarkNeedsLogin(userID string, ttl time.Duration) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = traeNeedsLoginTTL
+	}
+	until := time.Now().Add(ttl)
+	traeNeedsLoginMu.Lock()
+	defer traeNeedsLoginMu.Unlock()
+	traeNeedsLoginAt[userID] = until
+}
+
+// traeNeedsLoginCached 该账号是否处于「已确认需重新登录」的退避期内。
+// 命中即代表上一轮已确认凭证被上游拒绝，无需再向上游试。
+func traeNeedsLoginCached(userID string) bool {
+	_, ok := traeNeedsLoginUntil(userID)
+	return ok
+}
+
+// traeNeedsLoginUntil 取退避截止时刻；已过期顺手清掉（允许再试一次）。
+func traeNeedsLoginUntil(userID string) (time.Time, bool) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return time.Time{}, false
+	}
+	traeNeedsLoginMu.Lock()
+	defer traeNeedsLoginMu.Unlock()
+	until, ok := traeNeedsLoginAt[userID]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !time.Now().Before(until) {
+		delete(traeNeedsLoginAt, userID)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// traeClearNeedsLogin 撤销标记（续期并验证通过后调用）。
+func traeClearNeedsLogin(userID string) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return
+	}
+	traeNeedsLoginMu.Lock()
+	defer traeNeedsLoginMu.Unlock()
+	delete(traeNeedsLoginAt, userID)
+}
+
+// traeVerifyRefreshedJWT 用刚拿到的新 JWT 探一次上游，确认它不是「签出来也一样被拒」的废票。
+//
+// ExchangeToken 的坑：refresh_token 还在，但登录态已被吊销，换出来的 JWT 时间上
+// 完全合法（exp 还是 8 小时后），上游却仍按 4014 拒绝。以前这种情况也算「续期成功」，
+// 前端弹「续期成功」、实际一次都签不了到。
+//
+// 返回 (verified, authFailed)：
+//   - (true, false)  验证通过（上游返回 code=0）
+//   - (false, true)  上游明确按鉴权拒绝 → 应标记需重新登录
+//   - (false, false) 网络/解析等非鉴权错误 → 无法验证，但不应据此判定凭证已死
+func traeVerifyRefreshedJWT(a upstream.TraeAccount, jwt string) (verified, authFailed bool) {
+	a2 := a
+	a2.JWT = jwt
+	if _, _, _, err := upstream.TraeStatus(a2); err != nil {
+		if upstream.TraeAuthFailed(err) {
+			return false, true
+		}
+		return false, false
+	}
+	return true, false
+}
+
+// traeRefreshMessage 拼续期成功文案：未验证时在末尾注明，别把「没验」说成「验过了」。
+func traeRefreshMessage(base string, verified bool) string {
+	if verified {
+		return base
+	}
+	return base + "（续期后验证遇到网络错误，未验证）"
+}
 
 // traeRefreshResult 单账号续期结果。
 type traeRefreshResult struct {
@@ -55,6 +158,20 @@ type traeRefreshResult struct {
 // traeRefreshOne 续期单个账号。force=true 时忽略「还没到点」直接续。
 func (p *Panel) traeRefreshOne(a upstream.TraeAccount, force bool) traeRefreshResult {
 	res := traeRefreshResult{Name: a.Name, UserID: a.UserID}
+
+	// ── 退避：已确认需重新登录的账号这一轮直接放过 ──────────────────────────
+	// 必须放在「还没到点」判断**之前**：被上游吊销的 JWT 在时间上往往仍未过期，
+	// 先判有效期只会一直回 skipped，把「已被拒绝」这个事实盖住。
+	// force 是用户手动点的续期（通常刚在面板里重登完），允许越过退避。
+	if !force {
+		if until, ok := traeNeedsLoginUntil(a.UserID); ok {
+			res.Status = "fail"
+			res.Message = fmt.Sprintf("该账号需重新登录（%s 前已确认），已跳过自动续期",
+				until.Local().Format("2006-01-02 15:04"))
+			return res
+		}
+	}
+
 	if !force && !upstream.TraeNeedsRefresh(a, traeRefreshMargin) {
 		res.Status = "skipped"
 		res.Message = "凭证仍在有效期内，无需续期"
@@ -68,20 +185,37 @@ func (p *Panel) traeRefreshOne(a upstream.TraeAccount, force bool) traeRefreshRe
 	if rt := strings.TrimSpace(a.RefreshToken); rt != "" {
 		jwt, newRT, err := upstream.TraeExchangeToken(rt)
 		if err == nil {
+			// 换到 JWT ≠ 凭证可用：登录态被吊销时照样能换出一张 8h 有效的废票。
+			// 先验证再写回，别把「换了张废票」当成功报给前端。
+			verified, denied := traeVerifyRefreshedJWT(a, jwt)
+			if denied {
+				traeMarkNeedsLogin(a.UserID, traeNeedsLoginTTL)
+				res.Status, res.Method = "fail", "api"
+				res.Message = "续期后仍被上游拒绝（需重新登录）"
+				log.Printf("panel: Trae 续期(api)后仍被上游拒绝 uid=%s，标记需重新登录", a.UserID)
+				return res
+			}
 			if _, serr := upstream.SaveTraeAccount(p.cfg.TraeDataDir, upstream.TraeAccount{
 				UserID: a.UserID, JWT: jwt, RefreshToken: newRT,
 			}); serr != nil {
 				res.Status, res.Method, res.Message = "fail", "api", "续期成功但写回失败: "+serr.Error()
 				return res
 			}
-			res.Status, res.Method, res.Message = "refreshed", "api", "已用 refresh_token 续期"
+			traeClearNeedsLogin(a.UserID)
+			res.Status, res.Method = "refreshed", "api"
+			res.Message = traeRefreshMessage("已用 refresh_token 续期", verified)
 			if exp, ok := upstream.JWTExpiry(jwt); ok {
 				res.ExpiresAt = exp.Local().Format("2006-01-02 15:04")
 			}
-			log.Printf("panel: Trae 续期成功(api) uid=%s 新到期 %s", a.UserID, res.ExpiresAt)
+			log.Printf("panel: Trae 续期成功(api) uid=%s 新到期 %s 已验证=%v", a.UserID, res.ExpiresAt, verified)
 			return res
 		}
 		res.Message = "refresh_token 续期失败：" + err.Error()
+		if upstream.TraeAuthFailed(err) {
+			// 鉴权类失败：refresh_token 已死，下一轮别再拿它撞墙。
+			traeMarkNeedsLogin(a.UserID, traeNeedsLoginTTL)
+			res.Message += "（需重新登录）"
+		}
 		log.Printf("panel: Trae 续期(refresh_token)失败 uid=%s: %v，改试浏览器通道", a.UserID, err)
 	}
 
@@ -100,6 +234,18 @@ func (p *Panel) traeRefreshOne(a upstream.TraeAccount, force bool) traeRefreshRe
 	if err != nil {
 		res.Status, res.Method = "fail", "browser"
 		res.Message = strings.TrimSpace(res.Message + "；浏览器续期失败：" + err.Error())
+		if upstream.TraeAuthFailed(err) {
+			traeMarkNeedsLogin(a.UserID, traeNeedsLoginTTL)
+			res.Message += "（需重新登录）"
+		}
+		return res
+	}
+	verified, denied := traeVerifyRefreshedJWT(a, jwt)
+	if denied {
+		traeMarkNeedsLogin(a.UserID, traeNeedsLoginTTL)
+		res.Status, res.Method = "fail", "browser"
+		res.Message = "续期后仍被上游拒绝（需重新登录）"
+		log.Printf("panel: Trae 续期(browser)后仍被上游拒绝 uid=%s，标记需重新登录", a.UserID)
 		return res
 	}
 	if _, serr := upstream.SaveTraeAccount(p.cfg.TraeDataDir, upstream.TraeAccount{
@@ -108,11 +254,13 @@ func (p *Panel) traeRefreshOne(a upstream.TraeAccount, force bool) traeRefreshRe
 		res.Status, res.Method, res.Message = "fail", "browser", "续期成功但写回失败: "+serr.Error()
 		return res
 	}
-	res.Status, res.Method, res.Message = "refreshed", "browser", "已用绑定的浏览器会话续期"
+	traeClearNeedsLogin(a.UserID)
+	res.Status, res.Method = "refreshed", "browser"
+	res.Message = traeRefreshMessage("已用绑定的浏览器会话续期", verified)
 	if exp, ok := upstream.JWTExpiry(jwt); ok {
 		res.ExpiresAt = exp.Local().Format("2006-01-02 15:04")
 	}
-	log.Printf("panel: Trae 续期成功(browser) uid=%s 新到期 %s", a.UserID, res.ExpiresAt)
+	log.Printf("panel: Trae 续期成功(browser) uid=%s 新到期 %s 已验证=%v", a.UserID, res.ExpiresAt, verified)
 	return res
 }
 

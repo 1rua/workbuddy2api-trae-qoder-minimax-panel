@@ -456,6 +456,79 @@ func singleScopeOf(list []Cookie) (string, string, bool) {
 	return d, p, true
 }
 
+// MergeCookiesFrom 把另一份快照里**更可信**的 Cookie 合并进来（幂等）。
+//
+// 用途：面板列表页对同一个账号并发查两个上游接口（活动/积分），每个请求都会
+// 从响应头吸收 Set-Cookie。两个 goroutine 直接改同一份 Account 是数据竞争
+// （append 同一个 slice = 丢票/串票），所以各自改**自己的克隆**，最后在这里
+// 串行合并回主对象。
+//
+// 覆盖规则（宁可少覆盖，不可把旧票据盖到新票据上）：
+//  1. 本地没有的键 → 追加；
+//  2. 两边都有：src 观测到绝对过期时间且比本地更晚 → 取 src（服务端续期的形态）；
+//  3. 两边都没有绝对时间：本地值为空时取 src（补齐），否则保留本地；
+//  4. 其余（src 更旧/无法比较）→ 保留本地。
+func (a *Account) MergeCookiesFrom(src []Cookie) int {
+	if a == nil || len(src) == 0 {
+		return 0
+	}
+	index := make(map[string]int, len(a.Cookies))
+	for i, c := range a.Cookies {
+		index[cookieMergeKey(c.Name, c.Domain, c.Path)] = i
+	}
+	changed := 0
+	for _, s := range src {
+		if s.Name == "" {
+			continue
+		}
+		key := cookieMergeKey(s.Name, s.Domain, s.Path)
+		idx, exists := index[key]
+		if !exists {
+			a.Cookies = append(a.Cookies, s)
+			index[key] = len(a.Cookies) - 1
+			changed++
+			continue
+		}
+		cur := a.Cookies[idx]
+		switch {
+		case s.ExpiresKnown && s.Expires > 0 && (!cur.ExpiresKnown || s.Expires > cur.Expires):
+		case !s.ExpiresKnown && !cur.ExpiresKnown && cur.Value == "" && s.Value != "":
+		default:
+			continue
+		}
+		if cur != s {
+			a.Cookies[idx] = s
+			changed++
+		}
+	}
+	if changed > 0 {
+		a.RefreshTicketDeadline()
+	}
+	return changed
+}
+
+// ResetDeadConclusions 换过凭据后清掉「会话已死 / 需人工登录」这类**死结论**。
+//
+// 这些字段（ProbeState=login_dead、RenewResult=needs_login 及其原因）描述的是
+// **旧凭据**的观测结果，不是账号的固有属性。用户重新登录成功后如果还留着
+// ProbeState=login_dead，面板就会一直显示「需重新登录」（needs_manual=true），
+// 而 can_auto_renew 已经是 true —— 两个字段自相矛盾，用户按提示重扫一遍还是这句话。
+//
+// 只清"死结论"，**保留** session_only / ok / probed 这类有效探测结论：
+// 它们描述的是票据形态（会话级 or 带绝对时间），跨登录依然成立，而且
+// RefreshTicketDeadline 的契约明确要求"探测结论不能被一次未命中擦掉"。
+func (a *Account) ResetDeadConclusions() {
+	if a == nil {
+		return
+	}
+	if a.ProbeState == "login_dead" {
+		a.ProbeState, a.ProbeMsg = "", ""
+	}
+	if a.RenewResult == "needs_login" {
+		a.RenewResult, a.RenewFailAt, a.RenewFailMsg = "", "", ""
+	}
+}
+
 // =============================================================================
 // 身份槽（Identity Slot）：一个账号一份 profile + 一份设备 ID
 // =============================================================================
@@ -998,6 +1071,10 @@ func Upsert(p *Pool, acc *Account) (*Account, bool) {
 		a.Cookies = acc.Cookies
 		a.RefreshTicketDeadline()
 		a.SavedAt = acc.SavedAt
+		// 凭据换了 → 上一次「会话已死 / 需人工登录」的结论作废。
+		// 不清会把账号锁死在「需重新登录」：面板 needs_manual 恒为真，
+		// 而 can_auto_renew 已经能续期，两个字段互相打脸（实测 2026-11-04）。
+		a.ResetDeadConclusions()
 		if acc.Identity != "" {
 			a.Identity = acc.Identity
 		}

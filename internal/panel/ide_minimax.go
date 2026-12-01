@@ -31,11 +31,11 @@ func (p *Panel) minimaxAccounts(w http.ResponseWriter, r *http.Request) {
 		current = minimax.Fingerprint(cred.AccessToken)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"accounts":     st,
-		"current_id":   current,
-		"pool_path":    minimax.PoolPath(),
-		"has_client":   current != "",
+		"ok":         true,
+		"accounts":   st,
+		"current_id": current,
+		"pool_path":  minimax.PoolPath(),
+		"has_client": current != "",
 	})
 }
 

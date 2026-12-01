@@ -13,6 +13,7 @@ package panel
 import (
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -24,8 +25,8 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/ideauth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -43,6 +44,9 @@ type Config struct {
 	APIKey    string               // 空 = 不鉴权（与主服务同语义）；与 Live 同时给出时 Live 优先
 	RedisMode string               // "upstash" / "noop"，仅观测透出
 	Version   string               // 面板版本号（展示用）
+	// Listen 主服务监听地址（如 ":7863" / "127.0.0.1:7863"）。
+	// 只用于安全提示：判断面板是否暴露在局域网；不参与监听逻辑本身。
+	Listen string
 
 	// Live 运行期可变配置（在线改配置立即生效）。
 	Live *livecfg.Holder
@@ -174,11 +178,11 @@ func New(cfg Config) *Panel {
 		cfg.RedisMode = "noop"
 	}
 	p := &Panel{
-		cfg:     cfg,
-		mux:     http.NewServeMux(),
-		started: time.Now(),
-		logs:    NewRing(500),
-		logins:  map[string]loginSession{},
+		cfg:      cfg,
+		mux:      http.NewServeMux(),
+		started:  time.Now(),
+		logs:     NewRing(500),
+		logins:   map[string]loginSession{},
 		mmLogins: map[string]*minimax.DeviceSession{},
 	}
 	p.routes()
@@ -401,7 +405,42 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// model_locks 模型级限流全清单（哪些模型不能用、锁了几个号、还要锁多久）：
 		// 与 accounts 的账号池视图互补，前端「模型锁池」表直接渲染。无锁时为 null。
 		"model_locks": p.cfg.Pool.ModelLockView(),
+		// security 暴露面提示：监听地址是否在局域网 + 是否设置 API Key。
+		// 只提示不自动收紧——自动改监听会把用户锁在面板外。
+		"security": p.panelSecurity(),
 	})
+}
+
+// panelSecurity 汇总面板的暴露面风险，供总览提示。
+//
+// 判定口径：host 为空 / 0.0.0.0 / :: 视为监听所有网卡（局域网可达）；
+// 127.0.0.1 / ::1 / 具体内网 IP 不算「全网卡暴露」。
+func (p *Panel) panelSecurity() map[string]any {
+	host, _, err := net.SplitHostPort(p.cfg.Listen)
+	if err != nil {
+		host = p.cfg.Listen
+	}
+	host = strings.Trim(host, "[]")
+	lan := host == "" || host == "0.0.0.0" || host == "::"
+	keyEmpty := p.apiKey() == ""
+	out := map[string]any{
+		"listen":        p.cfg.Listen,
+		"lan_exposed":   lan,
+		"api_key_empty": keyEmpty,
+	}
+	switch {
+	case lan && keyEmpty:
+		out["level"] = "high"
+		out["warning"] = "面板监听在所有网卡且未设置 API Key：同网段任何设备都能调用签到、切号、删号等写接口。" +
+			"建议把 config.json 的 listen 改成 127.0.0.1:7863，或设置一个足够强的 api_key。"
+	case lan:
+		out["level"] = "warn"
+		out["warning"] = "面板监听在所有网卡：请确认 api_key 足够强，或把 listen 改成 127.0.0.1:7863。"
+	case keyEmpty:
+		out["level"] = "warn"
+		out["warning"] = "未设置 api_key：本机上的其他程序可直接调用面板接口。"
+	}
+	return out
 }
 
 // logsHandler 返回日志环形缓冲快照（时间升序，含频道标记 chat/task/sys）。

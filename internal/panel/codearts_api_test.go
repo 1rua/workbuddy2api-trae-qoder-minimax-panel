@@ -8,10 +8,10 @@ func TestCaWelfareClaimJudgement(t *testing.T) {
 	tr := true
 	fl := false
 	cases := []struct {
-		name       string
-		a          caWelfareActivity
-		wantClaim  bool
-		wantCan    bool
+		name      string
+		a         caWelfareActivity
+		wantClaim bool
+		wantCan   bool
 	}{
 		{"已领-状态CLAIMED", caWelfareActivity{Status: "CLAIMED"}, true, false},
 		{"已领-状态CONFIRM", caWelfareActivity{Status: "CONFIRM"}, true, false},
@@ -41,9 +41,9 @@ func TestCaWelfareIDSafe(t *testing.T) {
 		"daily_2026":    "daily_2026",
 		"a-b_c9":        "a-b_c9",
 		"';alert(1);//": "__alert_1____",
-		"中文":           "__",
+		"中文":            "__",
 		"":              "_",
-		"a\"b'c":       "a_b_c",
+		"a\"b'c":        "a_b_c",
 	}
 	for in, want := range cases {
 		if got := caWelfareIDSafe(in); got != want {

@@ -716,10 +716,27 @@ async function loadModelQueue() {
   if ($('mqNote')) $('mqNote').textContent = 'WorkBuddy 池内实况 · Trae 请求额度 · Trae 通道并发 · 更新于 ' + new Date().toLocaleTimeString();
 }
 
+// renderSecWarn 显示面板暴露面告警（监听所有网卡 / 未设 api_key）。
+// 只提示，不自动改配置；用户可选择本次会话不再提示。
+function renderSecWarn(sec) {
+  const el = $('secWarn');
+  if (!el) return;
+  if (!sec || !sec.warning || sessionStorage.getItem('secWarnHidden') === '1') {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = '<span><b>安全提示</b>　' + esc(sec.warning) + '</span>' +
+    '<span class="x" id="secWarnX">本次会话不再提示</span>';
+  const x = $('secWarnX');
+  if (x) x.onclick = () => { sessionStorage.setItem('secWarnHidden', '1'); el.hidden = true; };
+}
+
 async function loadOverview(quiet) {
   try {
     const d = await api('overview');
     overviewData = d;
+    renderSecWarn(d && d.security);
     // 账号池页已恢复：账号表 / 状态标签 / 单号运维按钮 / 批量操作都重新挂上 DOM，
     // 这里的全局计数同时喂给账号池页的统计条。
     if ($('sTotal')) $('sTotal').textContent = d.total;

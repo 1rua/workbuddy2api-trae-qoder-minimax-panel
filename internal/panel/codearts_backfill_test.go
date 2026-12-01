@@ -23,10 +23,10 @@ func caUnknown(name, value string) codearts.Cookie {
 //	SSOTGC=session;SSOJTC=1767225600;CASTGCLOW=unknown;expires_known=37/55;session_cookies=14
 func TestCodeartsEvidenceOfFormat(t *testing.T) {
 	cs := []codearts.Cookie{
-		caObs("SSOTGC", "v1", -1),        // 会话级
+		caObs("SSOTGC", "v1", -1),         // 会话级
 		caObs("SSOJTC", "v2", 1767225600), // 绝对过期
-		caObs("SessionID", "v3", -1),     // 会话级（非 SSO 名单，只计入末尾统计）
-		caUnknown("CASTGCLOW", "v4"),     // 未知
+		caObs("SessionID", "v3", -1),      // 会话级（非 SSO 名单，只计入末尾统计）
+		caUnknown("CASTGCLOW", "v4"),      // 未知
 	}
 	got := codeartsEvidenceOf(cs)
 	want := "SSOTGC=session;SSOJTC=1767225600;CASTGCLOW=unknown;hwid_cas_sid=unknown;" +

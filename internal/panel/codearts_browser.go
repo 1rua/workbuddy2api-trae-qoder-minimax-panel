@@ -1119,10 +1119,18 @@ func (p *Panel) codeartsAccounts(w http.ResponseWriter, r *http.Request) {
 // 这里再补上游接口查到的积分/签到状态 —— 后者要发网络请求，线上是必需的，
 // 但不该让字段契约的测试被网络拖慢。
 //
-// login_expired 的判据是**接口真的查不通**（会话失效），而不是"本地有没有
-// profile"——实测归档 profile 恢复不了登录态，拿它判活会把好号误判成僵尸。
+// login_expired 的判据是**接口真的说会话失效**（ErrSessionExpired），而不是
+// "接口调用失败"、也不是"本地有没有 profile"：实测归档 profile 恢复不了登录态，
+// 拿它判活会把好号误判成僵尸；而把 DNS 抖动/解析错误判成会话失效会让用户白扫一次码。
 func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 	item := codeartsAccountItemBase(a)
+
+	// 没有 Cookie 就没有会话可查：别打两个必然失败的请求，直接给「去登录」。
+	if len(a.Cookies) == 0 {
+		item["login_expired"] = true
+		item["action"], item["action_hint"] = "relogin", codeartsReloginHint
+		return item
+	}
 
 	// 每日能领多少积分 + 当前余额。
 	daily := a.DailyBonus
@@ -1130,13 +1138,20 @@ func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 	// 服务端说今天已领 ⇒ 直接算"已签到"。服务端是权威：
 	// 面板上显示"可签到"但点了才知道其实领过，是最让人困惑的状态。
 	serverClaimed := false
+	// lastErr 记录"接口打不通但不是会话失效"的原因（以前这类错误被直接吞掉，
+	// 面板只会显示一个既不是失效也不是正常的四不像状态）。
+	lastErr := ""
 
 	/*
 	 * ⚠ 2026-11-08：这两个上游请求改成**并行**。
 	 *   以前是串行：Campaigns → Credits，各 8 秒超时 —— 一个死会话账号
 	 *   会把整张列表拖住 16 秒（账号之间虽然并发，但一个慢号就够面板卡半天）。
 	 *   并行后单号最坏 8 秒。
-	 *   两个请求互不依赖（一个查活动、一个查余额），并行没有副作用问题。
+	 *
+	 * ⚠ 2026-12：并行**必须各跑一个克隆**。doAPI 会把响应头里的 Set-Cookie
+	 *   吸收进 Account（append Cookie + 改元素 + 写 LastOKAt），两个 goroutine
+	 *   同时改同一个 Account.Cookies 就是数据竞争（丢票/串票，-race 直接报）。
+	 *   各自改克隆，两个请求都结束后在这里串行合并（MergeCookiesFrom）。
 	 */
 	type campResult struct {
 		camps []codearts.Campaign
@@ -1146,14 +1161,15 @@ func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 		ci  *codearts.CreditInfo
 		err error
 	}
+	ca, cb := codeartsCloneAccount(a), codeartsCloneAccount(a)
 	chCamp := make(chan campResult, 1)
 	chCredit := make(chan creditResult, 1)
 	go func() {
-		c, e := codearts.Campaigns(a)
+		c, e := codearts.Campaigns(ca)
 		chCamp <- campResult{c, e}
 	}()
 	go func() {
-		ci, e := codearts.Credits(a)
+		ci, e := codearts.Credits(cb)
 		chCredit <- creditResult{ci, e}
 	}()
 
@@ -1167,6 +1183,8 @@ func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 		}
 	} else if errors.Is(cr.err, codearts.ErrSessionExpired) {
 		expired = true
+	} else {
+		lastErr = "活动接口调用失败（不是会话失效）: " + cr.err.Error()
 	}
 	item["daily_bonus"] = daily
 	// 活动面值单独放 benefit_amount（契约澄清 #4）：daily_bonus 是既有的"今日
@@ -1186,21 +1204,51 @@ func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 		item["credits_used"] = ci.Used
 		item["credits_expiring"] = ci.Expiring
 	} else {
-		// 接口查不通 = 会话没了。用上次快照兜底，但要标出来。
+		// 接口查不通：先用上次快照兜底，但要把"这份数字是旧的"标出来。
 		if a.CreditsRemain > 0 {
 			item["credits"] = a.CreditsRemain
 			item["credits_total"] = a.CreditsTotal
 			item["credits_used"] = a.CreditsUsed
 			item["credits_expiring"] = a.CreditsExpiring
 		}
-		if errors.Is(lr.err, codearts.ErrSessionExpired) {
+		switch {
+		case errors.Is(lr.err, codearts.ErrSessionExpired):
 			// 会话已失效（等价于 failed）：credits 必须是 0，**不能**拿旧快照
 			// 冒充"当前余额"（契约澄清 #4）。旧值仍在 credits_total 等快照字段里。
 			item["credits"] = 0.0
+			expired = true
+		case lr.err != nil:
+			// ⚠ 这里以前无条件置 expired=true，于是**任何**错误（DNS、超时、
+			// JSON 解析失败）都会让面板显示「会话失效 · 需重新登录」，
+			// 用户白扫一次码。网络错误必须与"会话失效"分开（与
+			// codeartsKeepalivePhase 的口径一致）。
+			if lastErr == "" {
+				lastErr = "积分接口调用失败（不是会话失效）: " + lr.err.Error()
+			}
 		}
-		expired = true
 	}
+	// 合并两个克隆吸收到的新 Cookie（服务端常用 Set-Cookie 续票据）。
+	a.MergeCookiesFrom(ca.Cookies)
+	a.MergeCookiesFrom(cb.Cookies)
+	if t := codeartsLaterRFC3339(ca.LastOKAt, cb.LastOKAt); t != "" {
+		a.LastOKAt = t
+	}
+	item["last_ok_at"] = a.LastOKAt
+	item["ticket_deadline"] = a.TicketDeadline
+	item["ticket_source"] = a.TicketSource
 	item["login_expired"] = expired
+	if lastErr != "" {
+		item["last_error"] = lastErr
+	}
+
+	// 「下一步该干嘛」只能有一个答案（前端按这个字段决定按钮/提示）。
+	// 优先级：会话失效（必须重扫）> 接口暂时打不通（重试即可）。
+	switch {
+	case expired:
+		item["action"], item["action_hint"] = "relogin", codeartsReloginHint
+	case lastErr != "" && item["action"] == "":
+		item["action"], item["action_hint"] = "retry", codeartsRetryHint
+	}
 
 	// 存回快照（下次接口不通时还有底）。必须走 UpdatePool：续期/补采/签到
 	// 也在并发写同一个号池，裸 Load→Save 会把别人的修改冲掉。
@@ -1208,11 +1256,42 @@ func (p *Panel) codeartsAccountItem(a *codearts.Account) map[string]any {
 	return item
 }
 
+// codeartsLaterRFC3339 取两个 RFC3339 里较晚的那个（解析失败按空处理）。
+func codeartsLaterRFC3339(x, y string) string {
+	tx, ex := time.Parse(time.RFC3339, strings.TrimSpace(x))
+	ty, ey := time.Parse(time.RFC3339, strings.TrimSpace(y))
+	switch {
+	case ex == nil && ey == nil:
+		if ty.After(tx) {
+			return ty.Format(time.RFC3339)
+		}
+		return tx.Format(time.RFC3339)
+	case ex == nil:
+		return tx.Format(time.RFC3339)
+	case ey == nil:
+		return ty.Format(time.RFC3339)
+	}
+	return ""
+}
+
+// codeartsActionHint* 「下一步该干嘛」的固定文案（只有后端一处，前端直接展示）。
+const (
+	codeartsReloginHint = "会话已失效，需在面板点『登录并签到』重新扫码；" +
+		"华为会话约 7 小时不活动即失效"
+	codeartsRetryHint = "上游接口暂时打不通（网络/解析错误，不是会话失效）：稍后重试即可，不必重新扫码"
+)
+
 // codeartsAccountItemBase 账号行里**不依赖上游接口**的全部字段。
 //
 // 字段名以 C-CA-API@1 A 为准，且**空值也必须出现**（前端按字段名渲染"未知"，
 // 缺字段会被当成"后端没实现"）。
 func codeartsAccountItemBase(a *codearts.Account) map[string]any {
+	needsManual := codeartsNeedsManual(a)
+	// action 是**唯一**的动作判据：relogin 表示只能人工重扫，""表示无需动作。
+	action, actionHint := "", ""
+	if needsManual {
+		action, actionHint = "relogin", codeartsReloginHint
+	}
 	item := map[string]any{
 		"id":                   a.ID,
 		"label":                a.Label,
@@ -1238,7 +1317,9 @@ func codeartsAccountItemBase(a *codearts.Account) map[string]any {
 		"expires_known_count":  codeartsExpiresKnownCount(a.Cookies),
 		"session_cookie_count": codeartsSessionCookieCount(a.Cookies),
 		"can_auto_renew":       codearts.CanAutoRenew(a),
-		"needs_manual":         codeartsNeedsManual(a),
+		"needs_manual":         needsManual,
+		"action":               action,
+		"action_hint":          actionHint,
 	}
 	if len(a.Aliases) > 0 {
 		item["aliases"] = a.Aliases
