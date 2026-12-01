@@ -463,17 +463,16 @@ func (p *Panel) doubaoStatus(w http.ResponseWriter, r *http.Request) {
 // （可选）点签到按钮 → 读取页面状态。全程无窗口，约 15-40 秒。
 func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string) doubaoRunOutcome {
 	res := doubaoRunOutcome{}
-	// 出口地区预检（2 分钟缓存）：豆包签到活动仅对中国大陆开放，出口在海外时
-	// 活动页必回「该页面暂时不可用」/campaign not found。提前秒回明确原因，
-	// 不再为每个账号白启动一次无头浏览器干等 60 秒（一键签到慢的主因之一）。
+	// 出口信息只作**诊断**，不再作为拦截依据。
+	//
+	// 教训（2026-12-01）：之前用 myip.ipip.net 的探测结果直接判 region_blocked，
+	// 但那个探测走的是「进程环境变量里的代理」，而豆包页面走的是 Chrome 自己的
+	// 网络路径（系统代理 / 分流规则 / TUN）。两者完全可能不是同一个出口——
+	// 用户本机是国内 IP，却被一个落地在境外的 HTTP 代理探成了「美国」，
+	// 整批签到被误拦。地区到底行不行，交给真实打开活动页去判定（见下方
+	// 「该页面暂时不可用」分支），探测结果只用来在文案里附注 IP/地区。
 	eg := doubaoProbeEgress()
 	res.Egress = eg
-	if eg.OK && !eg.Mainland {
-		res.Phase = "region_blocked"
-		res.Msg = "出口地区不支持：当前出口 " + eg.IP + "（" + eg.Region +
-			"）——豆包签到活动仅对中国大陆开放，请把代理/出口切到中国大陆后重试"
-		return res
-	}
 	chrome, err := findChrome()
 	if err != nil {
 		return res.fail("error", "未找到 Chrome / Edge："+err.Error())
@@ -502,6 +501,8 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	cmd := exec.Command(chrome,
 		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
 		"--disable-extensions", "--window-size=1280,900",
+		// 不传 --no-proxy-server：让无头浏览器走和用户日常浏览器相同的网络路径
+		// （系统代理 / 分流规则）。豆包能不能打开，以真实页面为准，不靠外部探测猜。
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir="+dir,
 		"about:blank",
@@ -604,7 +605,13 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 			if st.Ready && strings.Contains(st.Sample, "该页面暂时不可用") {
 				msg := "豆包活动页提示「该页面暂时不可用」" + doubaoEgressHint() +
 					"——通常是出口地区不被支持（豆包活动仅对中国大陆开放）或活动已下线，无需重试等待"
-				return res.done("unknown", msg, sampleOf(last.Sample))
+				// 只有在页面明确拒绝、且探测确实落在境外时，才标 region_blocked
+				// （给用户 set_proxy 的动作）；探测本身不参与拦截，避免误判。
+				phase := "unknown"
+				if eg.OK && !eg.Mainland {
+					phase = "region_blocked"
+				}
+				return res.done(phase, msg, sampleOf(last.Sample))
 			}
 			if st.Ready && (st.Already || st.Success || st.Login || st.Card != "" ||
 				(st.Btn != "" && time.Since(started) > 12*time.Second)) {
@@ -1064,12 +1071,26 @@ var (
 	doubaoEgressAt     time.Time
 )
 
+// doubaoDirectClient 豆包的出口必须等于**用户本机**出口，因此显式禁用代理。
+//
+// 默认 http.Transport 会读 HTTP_PROXY/HTTPS_PROXY：进程一旦从带代理的终端/容器
+// 启动，探到的就是代理落地（实测 199.239.97.149 美国），把一个国内用户误判成
+// 境外、整批签到直接 region_blocked。豆包只对中国大陆开放，本来也不需要翻墙。
+func doubaoDirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
+}
+
 // doubaoProbeEgress 查当前出口 IP 与地区（缓存 2 分钟）。
 //
-// 为什么需要（2026-11-22 实测）：本机出口在美国（Clash Verge / 海外线路），
-// 豆包活动页对非中国大陆出口一律回「该页面暂时不可用」+ campaign not found。
-// 逐号无头浏览器干等 60 秒只会白白拖慢一键签到——预检失败就秒回 region_blocked，
-// 用户切回中国大陆出口后缓存过期即恢复。
+// 为什么需要（2026-11-22 实测）：出口在境外时，豆包活动页一律回「该页面暂时不可用」
+// + campaign not found。逐号无头浏览器干等 60 秒只会白白拖慢一键签到——预检失败就
+// 秒回 region_blocked，用户切回中国大陆出口后缓存过期即恢复。
+//
+// 预检必须直连（doubaoDirectClient）：它要回答的是「豆包请求会从哪里出去」，
+// 而不是「这个进程的环境变量指向哪个代理」。
 //
 // 解析「当前 IP：1.2.3.4  来自于：中国 广东 深圳」格式；预检失败按 OK=false
 // 处理（回落到浏览器流程，那里的「页面暂时不可用」检测仍会快速兜底）。
@@ -1080,7 +1101,7 @@ func doubaoProbeEgress() *doubaoEgress {
 		return doubaoEgressCached
 	}
 	e := &doubaoEgress{}
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := doubaoDirectClient(8 * time.Second)
 	resp, err := client.Get("https://myip.ipip.net")
 	if err != nil {
 		doubaoEgressCached, doubaoEgressAt = e, time.Now()
