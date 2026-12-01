@@ -16,14 +16,20 @@
   `RenewResult=needs_login` 这类**旧凭据**的死结论，不再出现「needs_manual=true 而
   can_auto_renew=true」自相矛盾、一直劝用户重扫的问题；
 - 账号项新增 `action`（relogin/retry）与 `action_hint`、`last_error`：区分「会话真失效」
-  与「DNS/网络抖动」，后者不再被误判成需要扫码。
+  与「DNS/网络抖动」，后者不再被误判成需要扫码；**没有 Cookie 时直接给 relogin**，
+  不再白打两个必然失败的请求；
+- 会话失效判定改为只认上游明确的 `ErrSessionExpired`，网络错误一律按「可重试」处理；
+  账号 key 统一去掉 32 字节前缀，避免同一账号被当成两个。
 
 **豆包状态可操作 + Cookie 提取修复**：
 - 提取客户端 Cookies 时连 `-wal` / `-shm` 边车一起拷：Chromium 是 WAL 模式，只拷主库
   会拿到 checkpoint 前的旧快照，用户刚登录完却提取不到新 sessionid；
 - 签到结果新增 `action` / `action_hint` / `region_blocked` / `egress_ip` / `region`：
   境外出口给 set_proxy、登录失效给 relogin、可恢复失败给 retry，不再只甩一句
-  「出口地区不支持」让用户猜。
+  「出口地区不支持」让用户猜；
+- 港澳台/大陆判定改为只认大陆（HK/MO/TW 也算「非大陆出口」，此前会被误放行）；
+- 数据目录支持 `DOUBAO_DATA_DIR` 显式指定，默认目录不存在时回落到「已存在且带 Cookies」
+  的候选目录，不再因换安装路径而报「未检测到客户端」。
 
 **Trae 续期退避**：被上游拒绝（4014）的账号，refresh_token 换出来的仍是废票、浏览器通道也
 换不出有效凭证。此前每小时巡检都盲试一遍（无 refresh_token 的还要起一次 30s+ 无头浏览器）。
