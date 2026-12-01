@@ -486,12 +486,20 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	if strings.TrimSpace(baseDir) == "" {
 		baseDir = traeBrowserBaseDir(nil)
 	}
-	dir := filepath.Join(baseDir, "doubao-browser", "tmp-"+time.Now().Format("20060102-150405"))
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
+	root := filepath.Join(baseDir, "doubao-browser")
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o755); err != nil {
 		return res.fail("error", "创建浏览器目录失败: "+err.Error())
+	}
+	// 目录名必须**唯一**：以前用 tmp-<秒级时间戳>，一键签到并发 2 个号时
+	// 两个 Chrome 会拿到同一个 --user-data-dir，第二个进程被 Chromium 的
+	// 单实例机制接管（直接退出、不另开调试端口），表现为其中一个号恒定
+	// 「浏览器调试端口未就绪」。MkdirTemp 保证并发下也各用各的 profile。
+	dir, err := os.MkdirTemp(root, "tmp-")
+	if err != nil {
+		return res.fail("error", "创建浏览器临时目录失败: "+err.Error())
 	}
 	defer os.RemoveAll(dir)
 	// 端口分配必须串行：freePort 是「探测后关闭」的 TOCTOU——两个并发会话可能
