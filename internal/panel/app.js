@@ -1518,6 +1518,16 @@ async function pollTraeLogin() {
 $('btnTraeStart').onclick = startTraeLogin;
 $('btnTraeStop').onclick = stopTraeBrowser;
 
+/* openTraeRelogin 从签到池的「需重新登录」直接进入 Trae 登录流程。
+   复用「添加账号 → Trae」：该流程按 UserID upsert，同一个号重登只刷新 JWT，
+   不会在 checkin_accounts.json 里多出一条重复账号。 */
+async function openTraeRelogin() {
+  openAdd();
+  switchAddTab('trae');
+  resetTraePanel();
+  await startTraeLogin();
+}
+
 /* ── Qoder 添加（浏览器登录 / 捕获本机当前登录态）────────────────────
    Qoder 的可用登录态只在桌面客户端里（网页版拿不到 IDE 能用的令牌），所以
    「浏览器登录」= 启动客户端 → 在客户端里用浏览器/扫码完成鉴权 → 面板盯着
@@ -2499,19 +2509,22 @@ async function loadTraeStatus(quiet) {
       list.innerHTML = ''; $('traeSummary').textContent = '';
       return;
     }
-    let done = 0, errs = 0, expired = 0;
+    let done = 0, errs = 0, expired = 0, needLogin = 0;
     // 列序与其它签到池统一：账号 | 积分 | 状态 | 操作（原来这里是 账号|状态|积分|操作）。
     const head = '<div class="thead"><div>账号</div><div>积分</div><div>状态</div><div>操作</div></div>';
     list.innerHTML = head + arr.map(a => {
       if (a.expired) expired++;
+      if (a.needs_login) needLogin++;
       if (a.error) errs++; else if (a.checked_in) done++;
-      const status = a.expired
-        ? UI.badge('todo', '!', '凭证过期')
-        : (a.error
-          ? UI.badge('todo', '!', '查询失败')
-          : (a.checked_in
-            ? UI.badge('ok', '✓', '今日已签')
-            : UI.badge('warn', '○', '未签到')));
+      const status = a.needs_login
+        ? UI.badge('todo', '!', '需重新登录')
+        : (a.expired
+          ? UI.badge('todo', '!', '凭证过期')
+          : (a.error
+            ? UI.badge('todo', '!', '查询失败')
+            : (a.checked_in
+              ? UI.badge('ok', '✓', '今日已签')
+              : UI.badge('warn', '○', '未签到'))));
       // 「积分」列显示**账号真实余额**（上游 ide_user_ent_usage 口径），
       // 签到额度另标在状态列下方 —— 之前这一列放的是 status 的 credits
       // （= 今日签到可得 100），看着像"账号只剩 100 积分"。
@@ -2529,11 +2542,15 @@ async function loadTraeStatus(quiet) {
       const renewBtn = (a.refreshable || a.has_profile || a.expired)
         ? UI.sub('data-trae-renew', a.user_id || '', '续期', renewTip) : '';
       // 签到按钮：未签 = 蓝底可点；已签 = 灰底禁用「已签到」；凭证过期 = 灰底禁用「签到」。
-      const ckBtn = a.expired
-        ? UI.off('签到', '凭证已过期，请先续期')
-        : (a.checked_in
-          ? UI.off('已签到', '今日已签到')
-          : UI.act('data-trae-uid', a.user_id || '', '签到', '今天签到（领每日额度）'));
+      // 上游明确拒绝（4014）时只能重登，给「重新登录」而不是让用户反复点注定失败的签到。
+      const ckBtn = a.needs_login
+        ? UI.act('data-trae-relogin', a.user_id || '', '重新登录',
+          '该账号的凭证已被上游拒绝（4014），需重新登录一次；登录成功会自动写回账号池')
+        : (a.expired
+          ? UI.off('签到', '凭证已过期，请先续期')
+          : (a.checked_in
+            ? UI.off('已签到', '今日已签到')
+            : UI.act('data-trae-uid', a.user_id || '', '签到', '今天签到（领每日额度）')));
       return '<div class="trow">' +
         '<div class="who"><div class="nm" title="' + esc(a.name || '') + '">' + esc(a.name || '未命名') + '</div>' +
         '<div class="id" title="' + esc(idTitle) + '">' + esc(a.user_id || '') + '</div></div>' +
@@ -2550,14 +2567,20 @@ async function loadTraeStatus(quiet) {
     const renewNote = ' · ' + autoN + '/' + arr.length + ' 可自动续期';
     // 统计行格式与其它平台统一：共 N 个 · 已签 M 个（异常情况追加说明）。
     const base = '共 ' + arr.length + ' 个 · 已签 ' + done;
-    $('traeSummary').textContent = expired
-      ? base + ' · ' + expired + ' 个凭证过期' + renewNote
-      : (errs
-        ? base + ' · ' + errs + ' 个查询失败' + renewNote
-        : base + renewNote);
+    // 优先级：需重新登录 > 凭证过期 > 查询失败 —— 前两者是「必须人工处理」，
+    // 混在「查询失败」里会让人以为是网络抖动，反复点签到。
+    const extra = needLogin
+      ? ' · ' + needLogin + ' 个需重新登录'
+      : (expired
+        ? ' · ' + expired + ' 个凭证过期'
+        : (errs ? ' · ' + errs + ' 个查询失败' : ''));
+    $('traeSummary').textContent = base + extra + renewNote;
     st.hidden = true;
     list.querySelectorAll('button[data-trae-uid]').forEach(b => {
       b.onclick = () => doTraeCheckin([b.dataset.traeUid]);
+    });
+    list.querySelectorAll('button[data-trae-relogin]').forEach(b => {
+      b.onclick = () => openTraeRelogin();
     });
     list.querySelectorAll('button[data-trae-renew]').forEach(b => {
       b.onclick = () => doTraeRenew([b.dataset.traeRenew]);
@@ -5532,6 +5555,11 @@ async function loadTraeIdeAccounts(quiet) {
         ops = a.checkin_only
           ? UI.off('未入库', '该账号尚未保存 IDE 登录态，点右上角「添加账号 → Trae」登录添加')
           : UI.off('当前', '已经是当前登录的账号');
+      } else if (a.stale) {
+        // 旧版快照（缺 iCube 登录密文）：写回去等于把客户端登录态清空。
+        // 这里必须挡在点按钮之前，而不是等用户切完重启才发现掉登录。
+        status = UI.badge('todo', '!', '快照过期');
+        ops = UI.off('切号', a.stale_reason || '该账号快照为旧版格式，切号会写坏登录态，请重新登录后再添加');
       } else if (a.checkin_only) {
         status = UI.badge('warn', '·', '仅签到凭证');
         ops = UI.off('切号', '该账号只有签到凭据、没有 IDE 登录态，无法切号');

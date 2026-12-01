@@ -164,10 +164,33 @@ func hasIcubicAuth(raw []byte) bool {
 	return strings.Contains(string(raw), "iCubeAuthInfo://")
 }
 
+// TraeSnapshotStale 判断快照能否安全写回。
+//
+// Trae 2.3+（iCube 内核）把登录态放进 `iCubeAuthInfo://icube.cloudide` 的加密 blob，
+// 2.3 之前的快照没有这个 key。把它写回去，客户端解不出会话，表现就是「切完号变未登录」
+// ——这正是号池里 11-11 那份 13KB 旧快照切号后掉登录的原因。
+//
+// 只按「key 是否存在」判定，不依赖本机能否解密：客户端有自己的密钥，我们解不开
+// 不等于客户端用不了；但**没有这个 key** 必然恢复不了登录态。
+func TraeSnapshotStale(s *TraeSnapshot) (stale bool, reason string) {
+	if s == nil || strings.TrimSpace(s.Storage) == "" {
+		return true, "快照为空"
+	}
+	if !strings.Contains(s.Storage, traeCloudideKey) {
+		return true, "快照是 Trae 2.3 之前的旧版格式（缺 iCube 登录密文），写回后客户端无法恢复登录态"
+	}
+	return false, ""
+}
+
 // RestoreTraeSnapshot 把快照写回 Trae IDE（切号）。
 func RestoreTraeSnapshot(s *TraeSnapshot, restoreMachine bool) error {
 	if s == nil || s.Storage == "" {
 		return fmt.Errorf("快照为空")
+	}
+	// 旧版快照必须在写盘前拦住：写进去等于把客户端登录态清空，
+	// 而且用户要等到重启 Trae 才发现「切完号退登录了」。
+	if stale, reason := TraeSnapshotStale(s); stale {
+		return fmt.Errorf("拒绝切号：%s。请先在 Trae 客户端登录该账号，再点「添加当前账号」重新保存", reason)
 	}
 	sp := TraeStoragePath()
 	if err := backupFile(sp); err != nil {
@@ -297,12 +320,19 @@ func SwitchTraeTo(id string, restoreMachine bool) (*TraeSnapshot, error) {
 	// 写回校验：重新读取并解密，确认磁盘上的当前登录账号确实变成了目标账号。
 	// 若此处不通过，说明写入被覆盖（通常是客户端没退干净），切号并不算成功。
 	if raw, err := os.ReadFile(TraeStoragePath()); err == nil {
+		// 先确认写进去的确实是「带登录密文」的新格式：旧快照/截断快照会在这里暴露，
+		// 否则 got=="" 会被下面的条件静默放过，等于把「切号成功」报给了用户。
+		if !strings.Contains(string(raw), traeCloudideKey) {
+			return nil, fmt.Errorf("切号未生效：写入后的 storage.json 不含 iCube 登录密文，请重新登录该账号后再添加")
+		}
 		got := TraeCurrentUIDFromStorageRaw(raw)
 		if got != "" && target.UserID != "" && got != target.UserID {
 			return nil, fmt.Errorf("切号未生效：写入后当前账号仍为 %s（期望 %s），请确认 Trae 已完全退出后重试", got, target.UserID)
 		}
 	}
 	target.SavedAt = time.Now().Format(time.RFC3339)
+	// target 指向 f.Accounts 里的元素，落盘后「保存时间」才不会永远停在旧值。
+	_ = SaveTraePool(f)
 	return target, nil
 }
 
@@ -316,6 +346,9 @@ type TraeAccountView struct {
 	MachineID string `json:"machine_id"`
 	// CheckinOnly 该账号只在 Trae 签到侧存在（无本地 IDE 登录态，不能切号）。
 	CheckinOnly bool `json:"checkin_only,omitempty"`
+	// Stale 快照为旧版格式（缺 iCube 密文），切号会写坏登录态 → 前端必须禁用切号。
+	Stale       bool   `json:"stale,omitempty"`
+	StaleReason string `json:"stale_reason,omitempty"`
 }
 
 // ListTraeAccounts 返回 Trae 号池视图。
@@ -330,13 +363,16 @@ func ListTraeAccounts() ([]TraeAccountView, error) {
 	}
 	out := make([]TraeAccountView, 0, len(f.Accounts))
 	for _, a := range f.Accounts {
+		stale, reason := TraeSnapshotStale(a)
 		out = append(out, TraeAccountView{
-			Email:     a.Email,
-			UserID:    a.UserID,
-			Name:      a.Name,
-			Current:   traeSnapKey(a) == curKey,
-			SavedAt:   a.SavedAt,
-			MachineID: a.MachineID,
+			Email:       a.Email,
+			UserID:      a.UserID,
+			Name:        a.Name,
+			Current:     traeSnapKey(a) == curKey,
+			SavedAt:     a.SavedAt,
+			MachineID:   a.MachineID,
+			Stale:       stale,
+			StaleReason: reason,
 		})
 	}
 	return out, nil

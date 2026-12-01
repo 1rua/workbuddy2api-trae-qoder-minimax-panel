@@ -44,6 +44,8 @@ type traeAccountView struct {
 	Refreshable bool `json:"refreshable,omitempty"`
 	// HasProfile 该账号有绑定的浏览器会话 → 可走无头浏览器通道自动续期。
 	HasProfile bool `json:"has_profile,omitempty"`
+	// NeedsLogin 上游明确拒绝该凭证（如 4014）→ 只能重新登录，重试不会好。
+	NeedsLogin bool `json:"needs_login,omitempty"`
 }
 
 // traeCheckinResult 单账号签到结果。
@@ -98,6 +100,9 @@ func (p *Panel) traeAccounts(w http.ResponseWriter, r *http.Request) {
 			checkedIn, credits, msg, err := upstream.TraeStatus(a)
 			if err != nil {
 				v.Error = err.Error()
+				// 鉴权类失败（4014 等）重试无意义：标出来让前端直接引导重新登录，
+				// 而不是挂个「签到」按钮让用户一遍遍点、日志刷一屏 4014。
+				v.NeedsLogin = upstream.TraeAuthFailed(err)
 			} else {
 				v.CheckedIn, v.Credits, v.Message = checkedIn, credits, msg
 			}
@@ -155,9 +160,27 @@ func (p *Panel) traeCheckin(w http.ResponseWriter, r *http.Request) {
 		}
 		res := traeCheckinResult{Name: a.Name, UserID: a.UserID}
 
+		// 本地 JWT 已过期就不打上游：必然 401，省一次注定失败的请求，
+		// 也避免把「凭证过期」显示成含糊的「查询失败」。
+		if exp, ok := upstream.TraeJWTExpiry(a.JWT); ok && time.Now().After(exp) {
+			res.Status, res.Message = "fail", upstream.TraeAuthHint(a)
+			failed++
+			results = append(results, res)
+			time.Sleep(1200 * time.Millisecond)
+			continue
+		}
+
 		// 预检：已签到直接跳过（claim 虽幂等，但少一次无谓请求）。
 		// 顺带取回「签到可得额度」（quota）——签到成功后按它记账（见 trae_credits.go）。
 		checkedIn, quota, _, sErr := upstream.TraeStatus(a)
+		if sErr != nil && upstream.TraeAuthFailed(sErr) {
+			// 凭证被上游拒绝：claim 必然同样失败，不再补一刀，直接把「需重新登录」告诉用户。
+			res.Status, res.Message = "fail", "凭证已被上游拒绝（需重新登录）"
+			failed++
+			results = append(results, res)
+			time.Sleep(1200 * time.Millisecond)
+			continue
+		}
 		if sErr == nil && checkedIn {
 			res.Status, res.Message = "already", "今日已签到"
 			already++
@@ -167,6 +190,7 @@ func (p *Panel) traeCheckin(w http.ResponseWriter, r *http.Request) {
 				earned = append(earned, traeCreditsEntry{UserID: a.UserID, Name: a.Name, Earned: quota})
 			}
 			results = append(results, res)
+			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
 
@@ -240,6 +264,11 @@ func (p *Panel) traeCheckinAll() {
 	earned := make([]traeCreditsEntry, 0, len(accts))
 	for _, a := range accts {
 		checkedIn, quota, _, sErr := upstream.TraeStatus(a)
+		if sErr != nil && upstream.TraeAuthFailed(sErr) {
+			failed++
+			log.Printf("panel: Trae 自动签到跳过 uid=%s：凭证已被上游拒绝，需重新登录", a.UserID)
+			continue
+		}
 		if sErr == nil && checkedIn {
 			already++
 			// 已签到同样计入当日所得（同日按账号覆盖，不会累加）。

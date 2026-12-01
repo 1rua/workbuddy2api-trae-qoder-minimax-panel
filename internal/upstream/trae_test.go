@@ -3,6 +3,7 @@ package upstream
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -52,5 +53,32 @@ func TestTraeAuthHint(t *testing.T) {
 	fresh := TraeAccount{JWT: fakeTraeJWT(time.Now().Add(time.Hour).Unix())}
 	if h := TraeAuthHint(fresh); h != "" {
 		t.Fatalf("未过期凭证不应给过期提示，got %q", h)
+	}
+}
+
+// TestTraeAuthFailed 鉴权类错误必须与网络/限流错误区分开。
+// 4014 是 Trae 实测的「无法认证该用户」，重试不会好，只能重新登录。
+func TestTraeAuthFailed(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{&TraeAPIError{Code: 4014, Msg: "not able to authenticate you"}, true},
+		{&TraeAPIError{Code: 401, Msg: "unauthorized"}, true},
+		{&TraeAPIError{Code: 403, Msg: "forbidden"}, true},
+		{&TraeAPIError{Code: 500, Msg: "internal"}, false},
+		{&TraeAPIError{Code: 429, Msg: "too many requests"}, false},
+		{fmt.Errorf("网络异常: EOF"), false},
+		{nil, false},
+	}
+	for _, c := range cases {
+		if got := TraeAuthFailed(c.err); got != c.want {
+			t.Errorf("TraeAuthFailed(%v) = %v, want %v", c.err, got, c.want)
+		}
+	}
+	// 错误文案保持兼容：日志与历史测试都按这个格式匹配。
+	e := &TraeAPIError{Code: 4014, Msg: "nope"}
+	if e.Error() != "上游返回 code=4014: nope" {
+		t.Errorf("错误文案变了：%q", e.Error())
 	}
 }

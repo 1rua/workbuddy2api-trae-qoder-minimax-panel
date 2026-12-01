@@ -26,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -436,6 +437,54 @@ func traeRandomUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// TraeAPIError 上游业务错误（HTTP 200 但 body.code != 0）。
+//
+// 之所以要单独定型：4014/401 这类是「凭证被上游拒绝」，重试一万次也不会好，
+// 面板必须把它和网络抖动、限流区分开——前者引导用户重新登录，后者才值得重试。
+type TraeAPIError struct {
+	Code int
+	Msg  string
+	// Hint 面向用户的中文提示（如「凭证已过期，请重新登录」）。
+	// 非空时 Error() 直接返回它，不把上游英文原文丢给用户；Code 仍保留，
+	// 供 TraeAuthFailed 判定——否则「本地已过期」这条最常见分支会漏判。
+	Hint string
+}
+
+func (e *TraeAPIError) Error() string {
+	if e.Hint != "" {
+		return e.Hint
+	}
+	return fmt.Sprintf("上游返回 code=%d: %s", e.Code, e.Msg)
+}
+
+// traeAuthHint 统一的鉴权提示文案：本地已过期优先用更具体的过期提示，
+// 否则对 4014 这类「凭证被上游吊销」给可操作的重登引导。
+func traeAuthHint(a TraeAccount, code int) string {
+	if hint := TraeAuthHint(a); hint != "" {
+		return hint
+	}
+	if TraeAuthFailed(&TraeAPIError{Code: code}) {
+		return fmt.Sprintf("凭证已被上游拒绝（code=%d），请在面板「Trae 签到 → 重新登录」重登该账号", code)
+	}
+	return ""
+}
+
+// TraeAuthFailed 是否为「需要重新登录」的鉴权类错误。
+//
+// 4014 是 Trae 实测返回的「无法认证该用户」（登录态被吊销/快照过期）；
+// 401/403 是标准 HTTP 语义；4015/10001 为同类鉴权族的防御性兜底。
+func TraeAuthFailed(err error) bool {
+	var ae *TraeAPIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Code {
+	case 401, 403, 4014, 4015, 10001:
+		return true
+	}
+	return false
+}
+
 // TraeStatus 预检账号签到状态。
 // 返回 checkedIn（今日是否已签）、credits（可领/现有积分）、message、error。
 func TraeStatus(a TraeAccount) (checkedIn bool, credits float64, message string, err error) {
@@ -454,14 +503,12 @@ func TraeStatus(a TraeAccount) (checkedIn bool, credits float64, message string,
 	}
 	if resp.Code != 0 {
 		// 鉴权失败且本地凭证确已过期 → 给可操作的中文提示，别把上游英文错误透给用户。
-		if hint := TraeAuthHint(a); hint != "" {
-			return resp.CheckedIn, 0, hint, fmt.Errorf("%s", hint)
-		}
+		hint := traeAuthHint(a, resp.Code)
 		msg := resp.Message
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", code)
 		}
-		return resp.CheckedIn, 0, msg, fmt.Errorf("上游返回 code=%d: %s", resp.Code, msg)
+		return resp.CheckedIn, 0, msg, &TraeAPIError{Code: resp.Code, Msg: msg, Hint: hint}
 	}
 	// credits 可能是数字或字符串，两种都收
 	if len(resp.Credits) > 0 {
@@ -522,14 +569,12 @@ func TraeCreditsUsage(a TraeAccount) (remaining, limit, used float64, expireUnix
 		return 0, 0, 0, 0, nil, fmt.Errorf("HTTP %d 非 JSON 响应: %s", code, traeTruncate(body, 200))
 	}
 	if resp.Code != 0 {
-		if hint := TraeAuthHint(a); hint != "" {
-			return 0, 0, 0, 0, nil, fmt.Errorf("%s", hint)
-		}
+		hint := traeAuthHint(a, resp.Code)
 		msg := resp.Message
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", code)
 		}
-		return 0, 0, 0, 0, nil, fmt.Errorf("上游返回 code=%d: %s", resp.Code, msg)
+		return 0, 0, 0, 0, nil, &TraeAPIError{Code: resp.Code, Msg: msg, Hint: hint}
 	}
 	unlimited := false
 	now := time.Now().Unix()
@@ -627,14 +672,12 @@ func TraeRequestLimits(a TraeAccount) (limits []TraeRequestLimit, parallelLimit 
 		return nil, 0, fmt.Errorf("HTTP %d 非 JSON 响应: %s", code, traeTruncate(body, 200))
 	}
 	if resp.Code != 0 {
-		if hint := TraeAuthHint(a); hint != "" {
-			return nil, 0, fmt.Errorf("%s", hint)
-		}
+		hint := traeAuthHint(a, resp.Code)
 		msg := resp.Message
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", code)
 		}
-		return nil, 0, fmt.Errorf("上游返回 code=%d: %s", resp.Code, msg)
+		return nil, 0, &TraeAPIError{Code: resp.Code, Msg: msg, Hint: hint}
 	}
 	num := func(m map[string]json.RawMessage, key string) (float64, bool) {
 		raw, ok := m[key]
@@ -728,14 +771,12 @@ func TraeClaim(a TraeAccount) (message string, err error) {
 		return "", fmt.Errorf("HTTP %d 非 JSON 响应: %s", code, traeTruncate(body, 200))
 	}
 	if resp.Code != 0 {
-		if hint := TraeAuthHint(a); hint != "" {
-			return hint, fmt.Errorf("%s", hint)
-		}
+		hint := traeAuthHint(a, resp.Code)
 		msg := resp.Message
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", code)
 		}
-		return msg, fmt.Errorf("上游返回 code=%d: %s", resp.Code, msg)
+		return msg, &TraeAPIError{Code: resp.Code, Msg: msg, Hint: hint}
 	}
 	return resp.Message, nil
 }
@@ -769,8 +810,8 @@ func traeTruncate(s string, n int) string {
 // refresh_token 可能轮换（响应里给新值就替换），所以调用方务必把返回值写回账号。
 
 const (
-	traeOAuthExchangeURL = "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken"
-	traeOAuthClientID    = "en1oxy7wnw8j9n"
+	traeOAuthExchangeURL  = "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken"
+	traeOAuthClientID     = "en1oxy7wnw8j9n"
 	traeOAuthClientSecret = "-"
 )
 

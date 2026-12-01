@@ -172,6 +172,17 @@ func SwitchQoderTo(email string, restoreMachineID bool) (*QoderSnapshot, error) 
 	if target == nil {
 		return nil, fmt.Errorf("号池中没有账号 %s", email)
 	}
+	// 写盘前先验凭证：access token 过期的账号切过去，客户端只会跳登录页，
+	// 等于把用户从当前可用的号上踢下线——比「切失败」更糟。
+	if target.Auth == nil || strings.TrimSpace(target.Auth.Token) == "" {
+		return nil, fmt.Errorf("该账号没有可用凭证，请重新登录后再添加")
+	}
+	if exp := strings.TrimSpace(target.Auth.ExpiresAt); exp != "" {
+		if t, perr := time.Parse(time.RFC3339, exp); perr == nil && time.Now().After(t) {
+			return nil, fmt.Errorf("该账号凭证已过期（%s），请重新登录后再切号",
+				t.Local().Format("2006-01-02 15:04"))
+		}
+	}
 	// 先保存当前账号（若已登录且与目标不同）
 	if cur, err := CaptureQoderSnapshot(); err == nil && cur.Email != "" &&
 		!strings.EqualFold(cur.Email, email) {
@@ -180,7 +191,16 @@ func SwitchQoderTo(email string, restoreMachineID bool) (*QoderSnapshot, error) 
 	if err := RestoreQoderSnapshot(target, restoreMachineID); err != nil {
 		return nil, err
 	}
+	// 写盘后回读：只认「auth.v1.dat 里现在确实是目标账号」。
+	// 不回读的话，客户端没退干净时会用内存里的旧凭据覆盖，切号静默失败却报成功。
+	if cur, err := ReadQoderAuth(); err != nil {
+		return nil, fmt.Errorf("切号未生效：写入后读不到登录态（%v），请确认 Qoder 已完全退出后重试", err)
+	} else if target.Email != "" && !strings.EqualFold(cur.User.Email, target.Email) {
+		return nil, fmt.Errorf("切号未生效：写入后当前账号仍为 %s（期望 %s），请确认 Qoder 已完全退出后重试",
+			cur.User.Email, target.Email)
+	}
 	target.SavedAt = time.Now().Format(time.RFC3339)
+	_ = SaveQoderPool(f) // target 是指向 f.Accounts 的指针，落盘才会更新「保存时间」
 	return target, nil
 }
 

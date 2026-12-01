@@ -91,6 +91,20 @@ func QoderSwitchedCheckinAll(logf func(string)) []QoderSwitchResult {
 			strings.EqualFold(snap.Email, email) {
 			_, _, _ = UpsertQoderAccount()
 		}
+		// 签到前必须确认「客户端现在真的是这个号」。
+		// 否则客户端没登进去时，QoderCheckin 会拿上一个号的登录态去签，
+		// 然后把「已签」记到目标号头上——该号当天会被 CheckinRecordTrusted 直接跳过，
+		// 积分却零增长（和 v1.15.13 修过的「假已签」是同一类事故）。
+		if curAuth, aerr := ReadQoderAuth(); aerr != nil ||
+			!strings.EqualFold(curAuth.User.Email, email) {
+			cur := ""
+			if aerr == nil && curAuth != nil {
+				cur = curAuth.User.Email
+			}
+			out = append(out, QoderSwitchResult{Email: email, Phase: "error",
+				Msg: "客户端未切到该账号（当前登录 " + firstNonEmpty(cur, "未知") + "），已跳过签到"})
+			continue
+		}
 		res, cerr := QoderCheckin() // 当前登录路径：真实设备指纹
 		phase := "error"
 		msg := ""

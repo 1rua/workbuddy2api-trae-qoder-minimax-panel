@@ -33,9 +33,9 @@ func (p *Panel) workbuddyAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	curUID, _ := ideauth.WorkBuddyCurrentUID()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"accounts": list,
-		"current":  curUID,
+		"ok":        true,
+		"accounts":  list,
+		"current":   curUID,
 		"configDir": ideauth.WorkBuddyConfigDir(),
 		"endpoints": ideauth.WorkBuddyEndpoints,
 	})
@@ -126,9 +126,17 @@ func (p *Panel) workbuddySwitch(w http.ResponseWriter, r *http.Request) {
 	killNote := ""
 	if req.Restart {
 		killNote = ideauth.KillClient(clientKey)
+		// 进程没退干净就写盘，客户端退出时会用内存里的旧会话覆盖回去。
+		if strings.Contains(killNote, "仍未退出") {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": killNote})
+			return
+		}
 	}
 	snap, err := ideauth.SwitchWorkBuddyTo(req.UID)
 	if err != nil {
+		if req.Restart {
+			_ = ideauth.LaunchClient(clientKey)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}

@@ -109,9 +109,19 @@ func (p *Panel) traeIdeSwitch(w http.ResponseWriter, r *http.Request) {
 	killNote := ""
 	if req.Restart {
 		killNote = ideauth.KillClient("trae")
+		// 进程没退干净时绝不能写盘：客户端退出会用内存里的旧凭据覆盖刚写入的文件，
+		// 而我们的回读发生在覆盖之前——会报「切换成功」，重启后却掉号。
+		if strings.Contains(killNote, "仍未退出") {
+			writeErr(w, http.StatusConflict, "trae_ide_switch_failed: "+killNote)
+			return
+		}
 	}
 	snap, err := ideauth.SwitchTraeTo(req.ID, req.RestoreMachine)
 	if err != nil {
+		// 已经关掉客户端了，失败就把它拉回来，别让用户面对一个空桌面。
+		if req.Restart {
+			_ = ideauth.LaunchClient("trae")
+		}
 		writeErr(w, http.StatusBadRequest, "trae_ide_switch_failed: "+err.Error())
 		return
 	}

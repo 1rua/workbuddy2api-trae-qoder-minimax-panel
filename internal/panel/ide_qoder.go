@@ -106,9 +106,17 @@ func (p *Panel) qoderSwitch(w http.ResponseWriter, r *http.Request) {
 	killNote := ""
 	if req.Restart {
 		killNote = ideauth.KillClient("qoder")
+		// 没退干净就写盘，客户端退出时会把内存里的旧凭据刷回来，覆盖刚写入的登录态。
+		if strings.Contains(killNote, "仍未退出") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "qoder_switch_failed: " + killNote})
+			return
+		}
 	}
 	snap, err := ideauth.SwitchQoderTo(req.Email, req.RestoreMachine)
 	if err != nil {
+		if req.Restart {
+			_ = ideauth.LaunchClient("qoder")
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "qoder_switch_failed: " + err.Error()})
 		return
 	}
@@ -307,18 +315,18 @@ func qoderLegacyCheckinItem(res *ideauth.QoderCheckinResult) ideauth.QoderChecki
 		}
 	}
 	item := ideauth.QoderCheckinItem{
-		Email:      res.Email,
-		Name:       res.Name,
-		UID:        res.UID,
-		Phase:      phase,
-		Msg:        res.Msg,
-		DeviceOK:   res.DeviceOK,
-		Refreshed:  res.Refreshed,
-		Exe:        res.Exe,
-		Base:       res.Base,
-		Scope:      res.Scope,
-		ClaimCID:   res.ClaimCID,
-		QuotaGroup: 1,
+		Email:        res.Email,
+		Name:         res.Name,
+		UID:          res.UID,
+		Phase:        phase,
+		Msg:          res.Msg,
+		DeviceOK:     res.DeviceOK,
+		Refreshed:    res.Refreshed,
+		Exe:          res.Exe,
+		Base:         res.Base,
+		Scope:        res.Scope,
+		ClaimCID:     res.ClaimCID,
+		QuotaGroup:   1,
 		Strategy:     ideauth.QoderStrategyFor(res.Email, phase, "", 1, verdict),
 		RotationRank: 1,
 	}
@@ -551,14 +559,14 @@ func (p *Panel) qoderEgressGet(w http.ResponseWriter, r *http.Request) {
 		// 而不是让用户以为自己手动选过。
 		effective := ideauth.QoderEffectiveDeviceMode(prof.Email, prof.DeviceMode)
 		profiles = append(profiles, map[string]any{
-			"email":                prof.Email,
-			"device_mode":          prof.DeviceMode,
+			"email":                 prof.Email,
+			"device_mode":           prof.DeviceMode,
 			"effective_device_mode": effective,
-			"auto_assigned":        prof.DeviceMode == ideauth.QoderDeviceModeAuto,
-			"proxy_url":            prof.ProxyURL,
-			"profile_dir":          dir,
-			"updated_at":           prof.UpdatedAt,
-			"last_probe":           probe,
+			"auto_assigned":         prof.DeviceMode == ideauth.QoderDeviceModeAuto,
+			"proxy_url":             prof.ProxyURL,
+			"profile_dir":           dir,
+			"updated_at":            prof.UpdatedAt,
+			"last_probe":            probe,
 		})
 	}
 	for _, a := range accounts {
