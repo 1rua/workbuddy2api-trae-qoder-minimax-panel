@@ -112,7 +112,7 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 
 	// 会话粘性：从请求体解析会话键，若该会话已绑定 minimax 账号则优先复用，
 	// 保证同一会话的多轮请求落在同一账号（上游有会话上下文与风控亲和性）。
-	sessKey, stickyID := h.minimaxSticky(body)
+	sessKey, stickyID := h.minimaxSticky(body, bareModel)
 
 	t0 := time.Now()
 	res, err := h.cfg.MinimaxPool.Chat(r.Context(), h.cfg.Minimax, minimax.ChatRequest{
@@ -206,7 +206,7 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 //
 // 返回 (会话键, 已绑定的账号 ID)。会话键为空或不支持粘性时返回空串，
 // 此时走普通轮询（不失败，只是不钉号）。
-func (h *Handler) minimaxSticky(body []byte) (string, string) {
+func (h *Handler) minimaxSticky(body []byte, bareModel string) (string, string) {
 	if h.cfg.Session == nil {
 		return "", ""
 	}
@@ -214,9 +214,10 @@ func (h *Handler) minimaxSticky(body []byte) (string, string) {
 	if key == "" {
 		return "", ""
 	}
-	// 按模型解析：绑定号在当前模型被冷却时视为不可用 → 上层重新分配，
-	// 避免钉在一个已经对该模型失败的号上反复失败。
-	if uid, ok := h.cfg.Session.ResolveForModel(key, "minimax"); ok {
+	// 传完整的 "minimax:<裸模型名>"：ResolveForModel 内部会用 ResolveModel 剥前缀，
+	// 得到 realm=minimax、bare=<模型名>，再据此向号池要"该模型上可用"的账号。
+	// 只传 "minimax" 会让 bare 变成 "minimax"，模型级冷却判定失真。
+	if uid, ok := h.cfg.Session.ResolveForModel(key, "minimax:"+bareModel); ok {
 		return key, uid
 	}
 	return key, ""

@@ -427,3 +427,62 @@ func TestMaxAttemptsScalesWithPool(t *testing.T) {
 		t.Errorf("换号次数应封顶 10，实际 %d", n)
 	}
 }
+
+// TestAvailableIDs 验证粘性路由用的可用列表。
+func TestAvailableIDs(t *testing.T) {
+	p := testPool(
+		mkAcc("a", "A", RegionGlobal),
+		mkAcc("b", "B", RegionGlobal),
+		mkAcc("c", "C", RegionGlobal),
+	)
+	ids := p.AvailableIDs("")
+	if len(ids) != 3 {
+		t.Fatalf("应有 3 个可用账号，实际 %d：%v", len(ids), ids)
+	}
+	// 冷却中的账号要排除（粘性校验依赖这个语义）。
+	p.MarkFailure("a", CoolHard, "", "401")
+	ids = p.AvailableIDs("")
+	if len(ids) != 2 {
+		t.Fatalf("冷却后应剩 2 个，实际 %d：%v", len(ids), ids)
+	}
+	for _, id := range ids {
+		if id == "a" {
+			t.Error("冷却中的 a 不该出现在可用列表")
+		}
+	}
+	// 模型级冷却：只排除该模型，其他模型仍可用。
+	p.MarkFailure("b", CoolSoft, "M3", "11102 model not available")
+	if ids := p.AvailableIDs("M3"); len(ids) != 1 {
+		t.Errorf("M3 上应只剩 1 个可用，实际 %v", ids)
+	}
+	if ids := p.AvailableIDs("M4"); len(ids) != 2 {
+		t.Errorf("M4 上应有 2 个可用（b 仅 M3 冷却），实际 %v", ids)
+	}
+}
+
+// TestStickySurvivesRepeatedPicks 验证同一粘性号在多轮请求中保持不变。
+//
+// 这是缓存命中的前提：上游 prompt cache 按账号隔离，若每轮换号，
+// 缓存永远打不中（实测表现为「日志一直在轮号」）。
+func TestStickySurvivesRepeatedPicks(t *testing.T) {
+	p := testPool(
+		mkAcc("a", "A", RegionGlobal),
+		mkAcc("b", "B", RegionGlobal),
+		mkAcc("c", "C", RegionGlobal),
+	)
+	// 模拟同一会话连续 30 轮请求：每次都带同一个 StickyID。
+	for i := 0; i < 30; i++ {
+		acc := p.Pick(PickOptions{StickyID: "b", Model: "M3"})
+		if acc == nil {
+			t.Fatalf("第 %d 轮选号失败", i)
+		}
+		if acc.ID != "b" {
+			t.Fatalf("第 %d 轮选到了 %s，粘性失效（应恒为 b）——会导致上游缓存打散", i, acc.ID)
+		}
+		// 模拟请求占用后归还（真实链路每轮都会 Acquire/Release）。
+		p.mu.Lock()
+		p.byID["b"].inFlight++
+		p.mu.Unlock()
+		p.Release("b")
+	}
+}

@@ -761,3 +761,55 @@ func (p *Pool) ForRegion(region string) int {
 	}
 	return n
 }
+
+// AvailableIDs 返回当前可用账号 ID 的有序列表（供会话粘性路由使用）。
+//
+// 与会话粘性（session.Router）的约定一致：返回的顺序即"分配优先级"，
+// 列表里不包含冷却中/熔断中/在途已满的账号——粘性路由用它校验"绑定的号是否
+// 仍然可用"，不可用就允许重新分配。
+//
+// model 非空时同时排除"该模型上冷却中"的账号：账号在 A 模型被上游拒绝时，
+// 换 B 模型仍可用，不该因为粘性把会话钉死在 A 上。
+func (p *Pool) AvailableIDs(model string) []string {
+	p.reload(false)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	out := make([]string, 0, len(p.state))
+	for _, s := range p.state {
+		if s == nil || s.acc == nil {
+			continue
+		}
+		if s.inFlight >= p.opts.MaxPerAccount {
+			continue
+		}
+		if now.Before(s.cooldownUntil) || now.Before(s.trippedUntil) {
+			continue
+		}
+		if model != "" && modelBlockedAt(s, model, now) {
+			continue
+		}
+		out = append(out, s.acc.ID)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// BindableIDs 返回全部账号 ID（含冷却中的）。
+//
+// 用途：粘性"首次分配"时宁可把会话绑到一个暂时冷却但会恢复的号上，
+// 也不要因为一粒种子缺失就退化成纯随机轮换（那样缓存必然打散）。
+// 分配逻辑自身仍会用 AvailableIDs 做校验。
+func (p *Pool) AllIDs() []string {
+	p.reload(false)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]string, 0, len(p.state))
+	for _, s := range p.state {
+		if s != nil && s.acc != nil {
+			out = append(out, s.acc.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
