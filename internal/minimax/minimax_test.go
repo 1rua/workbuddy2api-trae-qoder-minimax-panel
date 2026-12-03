@@ -273,3 +273,44 @@ func TestParseUsage(t *testing.T) {
 		t.Error("非法 JSON 不应判为有 usage")
 	}
 }
+
+// TestStreamUsageCarriesCache 验证流式 usage 会带回缓存命中字段。
+//
+// 回归背景：Anthropic 用 cache_read_input_tokens 表示「命中」、
+// cache_creation_input_tokens 表示「本次新建（未命中）」。早期实现只赋了
+// cacheHit 却没置 hasCache 标记，导致用量桶统计整体忽略缓存维度——
+// 表现为面板用量页「不显示缓存命中」，即使上游明明给了数据。
+func TestStreamUsageCarriesCache(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}`,
+		``,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		``,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":7,"output_tokens":28,"cache_read_input_tokens":197,"cache_creation_input_tokens":12}}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	u, err := WriteOpenAIStream(rec, strings.NewReader(sse), "minimax:MiniMax-M3", 1)
+	if err != nil {
+		t.Fatalf("WriteOpenAIStream: %v", err)
+	}
+	if u.CacheReadTokens != 197 {
+		t.Errorf("cache_read 应为 197，实际 %d", u.CacheReadTokens)
+	}
+	if u.CacheCreationToken != 12 {
+		t.Errorf("cache_creation 应为 12，实际 %d", u.CacheCreationToken)
+	}
+}
+
+// TestParseUsageCarriesCache 验证非流式用量同样带回缓存字段。
+func TestParseUsageCarriesCache(t *testing.T) {
+	raw := []byte(`{"usage":{"input_tokens":7,"output_tokens":28,"cache_read_input_tokens":197,"cache_creation_input_tokens":12}}`)
+	u, ok := ParseUsage(raw)
+	if !ok {
+		t.Fatal("应解析出 usage")
+	}
+	if u.CacheReadTokens != 197 || u.CacheCreationToken != 12 {
+		t.Errorf("缓存字段错误：read=%d creation=%d", u.CacheReadTokens, u.CacheCreationToken)
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/minimax"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 )
 
 // MiniMax 通道：模型名带 "minimax:" 前缀时整条链路走 Anthropic 协议，
@@ -153,7 +154,19 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 			st.completionTokens = usage.OutputTokens
 			st.totalTokens = usage.Total()
 			st.toks = int(usage.Total())
-			st.cacheHit = usage.CacheReadTokens
+			// 缓存命中：上游 Anthropic 协议给的槽位是 cache_read_input_tokens
+			// （命中）/ cache_creation_input_tokens（本次新建，非命中）。
+			//
+			// 必须同时置 hasCache=true，否则统计侧（logfmt/usage 桶/reqlog）
+			// 会把这段数据整体忽略——只赋 cacheHit 而不置标记，缓存命中率永远不显示。
+			if usage.CacheReadTokens > 0 || usage.CacheCreationToken > 0 {
+				st.cacheHit = usage.CacheReadTokens
+				// 未命中 = 输入里没走缓存的部分。Anthropic 的 input_tokens 本身
+				// 已不含 cache_read（见其 usage 语义），故直接用 input + creation。
+				st.cacheMiss = usage.InputTokens + usage.CacheCreationToken
+				st.hasCache = true
+			}
+			h.recordMinimaxUsage(st, res, bareModel, t0, time.Since(t0), st.ttfb)
 		}
 		return
 	}
@@ -175,7 +188,13 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 			st.completionTokens = pu.OutputTokens
 			st.totalTokens = pu.Total()
 			st.toks = int(pu.Total())
-			st.cacheHit = pu.CacheReadTokens
+			// 缓存命中口径与流式一致（见流式分支注释：必须同时置 hasCache）。
+			if pu.CacheReadTokens > 0 || pu.CacheCreationToken > 0 {
+				st.cacheHit = pu.CacheReadTokens
+				st.cacheMiss = pu.InputTokens + pu.CacheCreationToken
+				st.hasCache = true
+			}
+			h.recordMinimaxUsage(st, res, bareModel, t0, time.Since(t0), st.ttfb)
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -239,3 +258,49 @@ const (
 	// 又能避免每次列模型都真打上游。
 	minimaxModelsTTL = 10 * time.Minute
 )
+
+// recordMinimaxUsage 记录一次 minimax 请求的用量到时序账本。
+//
+// 为什么需要独立函数：chatCompletions 里的 recordAttempt 是局部闭包，绑定了
+// WorkBuddy 号池（pool.RecordTokenUsage 按 uid 记账、realm 从 auth.Auth 取）。
+// minimax 走独立号池，账号不是 auth.Auth，不能复用那条链路；但**用量口径必须
+// 一致**——否则面板「用量」页的 minimax 维度会缺 token/缓存命中，
+// 表现为「缓存命中不显示」。
+//
+// realm 固定 "minimax"：与 resolveModel 的前缀枚举一致，便于用量页按域聚合。
+func (h *Handler) recordMinimaxUsage(st *chatStat, res *minimax.ChatResult, bareModel string, started time.Time, total, ttfb time.Duration) {
+	if h.cfg.Usage == nil || st == nil {
+		return
+	}
+	model := bareModel
+	if model == "" {
+		model = st.model
+	}
+	// 速率：扣掉首 token 等待（与 WorkBuddy 口径一致，保证两域数字可比）。
+	var tps float64
+	hasTPS := false
+	if st.completionTokens > 0 {
+		if v, ok := tokensPerSecond(st.completionTokens, total, ttfb); ok {
+			tps, hasTPS = v, true
+		}
+	}
+	uid := ""
+	if res != nil {
+		uid = res.AccountID
+	}
+	h.cfg.Usage.Add(time.Now(), "minimax", uid, model, usage.Delta{
+		PromptTokens:     st.promptTokens,
+		HasPromptTokens:  st.promptTokens > 0,
+		CompletionTokens: st.completionTokens,
+		HasCompletion:    st.completionTokens > 0,
+		TotalTokens:      st.totalTokens,
+		HasTotal:         st.totalTokens > 0,
+		HasCacheTokens:   st.hasCache,
+		CacheHitTokens:   st.cacheHit,
+		CacheMissTokens:  st.cacheMiss,
+		LatencyMs:        total.Milliseconds(),
+		HasLatency:       true,
+		TokensPerSecond:  tps,
+		HasTPS:           hasTPS,
+	}, st.totalTokens > 0)
+}
