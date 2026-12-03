@@ -289,3 +289,32 @@ func mapStopReason(r string, hasTools bool) string {
 		return "stop"
 	}
 }
+
+// ParseUsage 从 Anthropic 非流式响应体提取用量。
+//
+// 与流式的 StreamUsage 同一口径（input_tokens/output_tokens/cache_*），
+// 供 server 层回填自身日志统计（wb2api 运行日志的 token 列）。
+func ParseUsage(raw []byte) (StreamUsage, bool) {
+	var in struct {
+		Usage struct {
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int64 `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return StreamUsage{}, false
+	}
+	// 两者全 0 = 上游没给有效用量（不当作 0 token 记录，避免污染统计）。
+	if in.Usage.InputTokens == 0 && in.Usage.OutputTokens == 0 {
+		return StreamUsage{}, false
+	}
+	return StreamUsage{
+		InputTokens:        in.Usage.InputTokens,
+		OutputTokens:       in.Usage.OutputTokens,
+		CacheReadTokens:    in.Usage.CacheReadInputTokens,
+		CacheCreationToken: in.Usage.CacheCreationTokens,
+		HasUsage:           true,
+	}, true
+}

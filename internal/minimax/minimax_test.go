@@ -150,7 +150,7 @@ func TestWriteOpenAIStream(t *testing.T) {
 	}, "\n")
 
 	rec := httptest.NewRecorder()
-	if err := WriteOpenAIStream(rec, strings.NewReader(sse), "minimax:MiniMax-M3", 100); err != nil {
+	if _, err := WriteOpenAIStream(rec, strings.NewReader(sse), "minimax:MiniMax-M3", 100); err != nil {
 		t.Fatalf("WriteOpenAIStream: %v", err)
 	}
 	body := rec.Body.String()
@@ -190,5 +190,86 @@ func TestLoadCredentials(t *testing.T) {
 	}
 	if c.ExpiresAt.IsZero() {
 		t.Error("expiresAtMs 未解析")
+	}
+}
+
+// TestWriteOpenAIStreamEmitsUsage 验证流式响应会输出 usage chunk。
+//
+// 回归背景：早期实现完全不解析 SSE 里的 usage，导致下游（sub2api 中转、
+// 面板、账单）统计到的 token 恒为 0——调用能用但用量全空，属于「静默失败」。
+// Anthropic 的 usage 在 message_start 是 (0,0) 占位，真实值在 message_delta。
+func TestWriteOpenAIStreamEmitsUsage(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":0,"output_tokens":0}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":7,"output_tokens":28,"cache_read_input_tokens":197}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	rec := httptest.NewRecorder()
+	usage, err := WriteOpenAIStream(rec, strings.NewReader(sse), "minimax:MiniMax-M3.1-Flash", 100)
+	if err != nil {
+		t.Fatalf("WriteOpenAIStream: %v", err)
+	}
+
+	// 1) 返回的用量正确（供 wb2api 自身日志统计）。
+	if !usage.HasUsage {
+		t.Fatal("应识别到 usage")
+	}
+	if usage.InputTokens != 7 || usage.OutputTokens != 28 {
+		t.Errorf("token 统计错误：input=%d output=%d，期望 7/28", usage.InputTokens, usage.OutputTokens)
+	}
+	if usage.Total() != 35 {
+		t.Errorf("total 应为 35，实际 %d", usage.Total())
+	}
+	if usage.CacheReadTokens != 197 {
+		t.Errorf("cache_read 应为 197，实际 %d", usage.CacheReadTokens)
+	}
+
+	// 2) SSE 输出里必须带 usage chunk（下游统计的依据）。
+	body := rec.Body.String()
+	if !strings.Contains(body, `"usage"`) {
+		t.Fatal("流式输出缺少 usage 字段（下游会统计为 0 token）")
+	}
+	if !strings.Contains(body, `"prompt_tokens":7`) {
+		t.Errorf("usage 里 prompt_tokens 应为 7，实际输出：%s", body)
+	}
+	if !strings.Contains(body, `"completion_tokens":28`) {
+		t.Errorf("usage 里 completion_tokens 应为 28，实际输出：%s", body)
+	}
+	if !strings.Contains(body, `"total_tokens":35`) {
+		t.Errorf("usage 里 total_tokens 应为 35，实际输出：%s", body)
+	}
+}
+
+// TestParseUsage 验证非流式响应用量解析。
+func TestParseUsage(t *testing.T) {
+	raw := []byte(`{"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":7,"output_tokens":27,"cache_read_input_tokens":100}}`)
+	u, ok := ParseUsage(raw)
+	if !ok {
+		t.Fatal("应解析出 usage")
+	}
+	if u.InputTokens != 7 || u.OutputTokens != 27 || u.Total() != 34 {
+		t.Errorf("解析错误：input=%d output=%d total=%d", u.InputTokens, u.OutputTokens, u.Total())
+	}
+	if u.CacheReadTokens != 100 {
+		t.Errorf("cache_read 应为 100，实际 %d", u.CacheReadTokens)
+	}
+
+	// 全 0 视为无有效用量（不污染统计）。
+	if _, ok := ParseUsage([]byte(`{"usage":{"input_tokens":0,"output_tokens":0}}`)); ok {
+		t.Error("全 0 不应判为有 usage")
+	}
+	// 非法 JSON 不 panic。
+	if _, ok := ParseUsage([]byte(`not json`)); ok {
+		t.Error("非法 JSON 不应判为有 usage")
 	}
 }
