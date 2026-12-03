@@ -88,7 +88,10 @@ func (p *Pool) Chat(ctx context.Context, c *Client, req ChatRequest) (*ChatResul
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		acc, err := p.AcquireWithRefresh(ctx, c, PickOptions{
+		// 选号与续期分两步做（而不是直接用 AcquireWithRefresh）：
+		// 续期失败时要把**这个号**记进 tried，否则下一轮还会选到它，白白耗尽
+		// 换号次数，最终把所有可用号都挡在门外。
+		picked, err := p.Acquire(ctx, PickOptions{
 			Model:    req.BareModel,
 			Exclude:  tried,
 			StickyID: sticky,
@@ -99,9 +102,27 @@ func (p *Pool) Chat(ctx context.Context, c *Client, req ChatRequest) (*ChatResul
 			if lastErr != nil {
 				return nil, lastErr
 			}
-			return nil, err
+			// 整池无可用号 → 换号无意义，直接报错；
+			// 单号故障 → 记下这个号接着试下一个（正常不会走到这里，兜底）。
+			if isPoolExhausted(err) {
+				return nil, err
+			}
+			continue
 		}
-		tried[acc.ID] = true
+		tried[picked.ID] = true
+
+		acc, err := p.ensureRefresh(ctx, c, picked.ID)
+		if err != nil {
+			// 续期失败：该号凭证已废。ensureRefresh 内部已把它冷却，
+			// 这里只要换下一个号重试即可——绝不能把单号故障升级成整请求失败。
+			p.Release(picked.ID)
+			lastErr = err
+			sticky = "" // 粘性号续期失败：下一轮不要继续钉它
+			log.Printf("[minimax] 账号=%s 续期失败（第 %d/%d 次尝试），换下一个号：%v",
+				truncate(firstNonEmpty(firstNonEmpty(picked.Label, picked.UserName), picked.ID), 20),
+				attempt, maxAttempts, err)
+			continue
+		}
 
 		// 按账号区域选上游基址（global 号必须打 agent.minimax.io）。
 		up := c.ForRegion(acc.Region)

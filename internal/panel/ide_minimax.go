@@ -60,6 +60,10 @@ func (p *Panel) minimaxAccounts(w http.ResponseWriter, r *http.Request) {
 			row["runtime_success"] = sn.SuccessCount
 			row["runtime_fail"] = sn.FailCount
 			row["runtime_model_blocks"] = sn.ModelBlocks
+			// 凭证彻底失效（需重新登录）：与普通冷却分开暴露，
+			// 否则用户会以为"等一会儿就好"，实际永远等不到。
+			row["runtime_cred_dead"] = sn.CredDead
+			row["runtime_cred_dead_reason"] = sn.CredDeadWhy
 		}
 		enriched = append(enriched, row)
 	}

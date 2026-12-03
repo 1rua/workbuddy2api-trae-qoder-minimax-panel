@@ -14,6 +14,9 @@ package minimax
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -97,6 +100,19 @@ type acctState struct {
 
 	// refreshing 标记续期中，防并发重复续期。
 	refreshing bool
+
+	// credDead 凭证已彻底失效（refresh_token 被轮换/过期，续不回来了）。
+	//
+	// 与一次性冷却的区别：续期失败是**永久性**的——只要用户不重新登录换 RT，
+	// 这个号永远不会恢复。若只用普通冷却（10 分钟），它就会每 10 分钟被重新
+	// 选中一次、失败一次、再冷却 10 分钟，形成「周期性空转」：既污染日志，
+	// 又在并发高时白占换号次数。
+	//
+	// 解除条件只有一个：号池文件里该账号的 RT 变了（用户重新登录/粘贴新凭证），
+	// reload 时比对指纹自动清除（见 reload）。
+	credDead       bool
+	credDeadRT     string // 判定失效时使用的 RT 指纹（用于检测"RT 换了"=已重新登录）
+	credDeadReason string
 
 	// stats 观测值。
 	successCount int64
@@ -198,6 +214,19 @@ func (p *Pool) reload(force bool) {
 		}
 		if old, ok := p.byID[a.ID]; ok {
 			// 已有运行态：只更新凭证字段，保留冷却/计数/在途。
+			//
+			// 但「凭证失效」标记要能被新凭证解除：用户在客户端重新登录后
+			// RT 会变，此时该号应立刻回到候选池（否则必须重启进程才能恢复）。
+			if old.credDead && a.RefreshToken != "" && credFingerprint(a.RefreshToken) != old.credDeadRT {
+				old.credDead = false
+				old.credDeadRT = ""
+				old.credDeadReason = ""
+				old.cooldownUntil = time.Time{}
+				old.coolKind = ""
+				old.coolReason = ""
+				old.failures = 0
+				old.trippedUntil = time.Time{}
+			}
 			old.acc = a
 			next = append(next, old)
 			nextByID[a.ID] = old
@@ -281,6 +310,11 @@ func (p *Pool) pickLocked(o PickOptions) *acctState {
 			return false
 		}
 		if s.inFlight >= p.opts.MaxPerAccount {
+			return false
+		}
+		// 凭证已彻底失效：排除，直到用户重新登录（reload 检测到 RT 变化才解除）。
+		// 这类号不可能靠等待恢复，让它进候选只会周期性失败。
+		if s.credDead {
 			return false
 		}
 		if now.Before(s.cooldownUntil) {
@@ -504,12 +538,31 @@ func isModelLevelError(reason string) bool {
 	return false
 }
 
-// errNoAccount 号池无可用账号。
-var ErrNoAccount = &poolError{msg: "minimax 号池没有可用账号（全部冷却/熔断/满载）"}
-
-type poolError struct{ msg string }
+// poolError 号池错误。
+//
+// exhausted 区分两种「选不到号」的语义，调用方的处置完全不同：
+//   - exhausted=true：整池都没有可用号（全部冷却/熔断/满载）。换号无意义，
+//     应立即把错误抛给客户端。
+//   - exhausted=false：单号不可用（续期失败等）。必须换下一个号重试，
+//     绝不能直接失败——否则一个 RT 失效的号就能让整个请求 502。
+type poolError struct {
+	msg       string
+	exhausted bool
+}
 
 func (e *poolError) Error() string { return e.msg }
+
+// isPoolExhausted 判断错误是否为「整池无可用号」（换号无意义）。
+func isPoolExhausted(err error) bool {
+	var pe *poolError
+	if errors.As(err, &pe) {
+		return pe.exhausted
+	}
+	return false
+}
+
+// ErrNoAccount 号池无可用账号。
+var ErrNoAccount = &poolError{msg: "minimax 号池没有可用账号（全部冷却/熔断/满载）", exhausted: true}
 
 // noAccountErr 生成更具体的「全都不可用」错误，说明是哪一类卡住了，
 // 便于客户端判断该换模型还是该等（对齐 WorkBuddy 号池的 gateway_hint 口径）。
@@ -537,33 +590,36 @@ func (p *Pool) noAccountErr(o PickOptions) error {
 		}
 	}
 	if modelCool > 0 {
-		return &poolError{msg: "minimax 模型 " + o.Model + " 在所有账号上冷却中（上游拒绝该模型），请换模型或稍后重试"}
+		return &poolError{msg: "minimax 模型 " + o.Model + " 在所有账号上冷却中（上游拒绝该模型），请换模型或稍后重试", exhausted: true}
 	}
 	if cooling > 0 || tripped > 0 {
 		s := "minimax 号池全部账号冷却中"
 		if !earliest.IsZero() {
 			s += "（最早 " + earliest.Format("15:04:05") + " 解冻）"
 		}
-		return &poolError{msg: s}
+		return &poolError{msg: s, exhausted: true}
 	}
 	return ErrNoAccount
 }
 
 // Snapshot 账号运行态快照（面板展示 / /status）。
 type Snapshot struct {
-	ID           string        `json:"id"`
-	Label        string        `json:"label"`
-	Region       string        `json:"region"`
-	UserID       string        `json:"user_id,omitempty"`
-	ExpiresAt    string        `json:"expires_at,omitempty"`
-	ExpiresIn    string        `json:"expires_in,omitempty"`
-	Cooling      bool          `json:"cooling"`
-	CoolKind     string        `json:"cool_kind,omitempty"`
-	CoolReason   string        `json:"cool_reason,omitempty"`
-	Until        time.Time     `json:"until,omitempty"`
-	InFlight     int           `json:"in_flight"`
-	Failures     int           `json:"failures"`
-	Tripped      bool          `json:"tripped"`
+	ID         string    `json:"id"`
+	Label      string    `json:"label"`
+	Region     string    `json:"region"`
+	UserID     string    `json:"user_id,omitempty"`
+	ExpiresAt  string    `json:"expires_at,omitempty"`
+	ExpiresIn  string    `json:"expires_in,omitempty"`
+	Cooling    bool      `json:"cooling"`
+	CoolKind   string    `json:"cool_kind,omitempty"`
+	CoolReason string    `json:"cool_reason,omitempty"`
+	Until      time.Time `json:"until,omitempty"`
+	InFlight   int       `json:"in_flight"`
+	Failures   int       `json:"failures"`
+	Tripped    bool      `json:"tripped"`
+	// CredDead 凭证彻底失效（需重新登录），与普通冷却分开暴露。
+	CredDead     bool          `json:"cred_dead"`
+	CredDeadWhy  string        `json:"cred_dead_reason,omitempty"`
 	LastErr      string        `json:"last_err,omitempty"`
 	SuccessCount int64         `json:"success_count"`
 	FailCount    int64         `json:"fail_count"`
@@ -588,6 +644,8 @@ func (p *Pool) Snapshots() []Snapshot {
 			Failures:     s.failures,
 			LastErr:      s.lastErr,
 			Tripped:      now.Before(s.trippedUntil),
+			CredDead:     s.credDead,
+			CredDeadWhy:  s.credDeadReason,
 			SuccessCount: s.successCount,
 			FailCount:    s.failCount,
 		}
@@ -632,10 +690,12 @@ func (p *Pool) Snapshots() []Snapshot {
 
 // Stats 汇总统计（/status 展示）。
 type Stats struct {
-	Total    int `json:"total"`
-	Ready    int `json:"ready"`
-	Cooling  int `json:"cooling"`
-	Tripped  int `json:"tripped"`
+	Total   int `json:"total"`
+	Ready   int `json:"ready"`
+	Cooling int `json:"cooling"`
+	Tripped int `json:"tripped"`
+	// Dead 凭证彻底失效（需重新登录）的账号数。
+	Dead     int `json:"dead"`
 	InFlight int `json:"in_flight"`
 	MaxPer   int `json:"max_per_account"`
 }
@@ -655,6 +715,12 @@ func (p *Pool) Stats() Stats {
 		}
 		if now.Before(s.trippedUntil) {
 			st.Tripped++
+			bad = true
+		}
+		// 凭证失效单独计数：面板要能一眼看出「这几个号得重新登录」，
+		// 而不是混在通用冷却里让人误以为「等一会儿就好了」。
+		if s.credDead {
+			st.Dead++
 			bad = true
 		}
 		if !bad {
@@ -715,7 +781,22 @@ func (p *Pool) ensureRefresh(ctx context.Context, c *Client, id string) (*Accoun
 	p.mu.Unlock()
 
 	if !okRefresh {
-		return nil, &poolError{msg: "minimax 账号续期失败（refresh_token 可能已失效，需重新登录）"}
+		// 续期失败 = 该号凭证已不可用（RT 被客户端轮换 / 已过期）。
+		//
+		// 必须做两件事：
+		//  1) 冷却它 —— 否则它一直满足「可选中」条件，每次被选中都在续期这一步
+		//     失败，既浪费换号次数，又是「每隔几次就 502」的直接成因；
+		//  2) 标记 credDead —— 续期失败是**永久性**的，光靠 10 分钟冷却会让它
+		//     每 10 分钟被重新选中一次、失败一次，形成周期性空转。
+		p.MarkFailure(id, CoolHard, "", "续期失败（refresh_token 可能已失效，需重新登录）")
+		p.MarkCredDead(id, acc.RefreshToken, "refresh_token 已失效，需重新登录")
+		// exhausted=false：这是**单号**故障，调用方必须换下一个号重试。
+		label := firstNonEmpty(acc.Label, acc.UserName)
+		if label == "" {
+			label = id
+		}
+		return nil, &poolError{msg: "minimax 账号 " + label +
+			" 续期失败（refresh_token 可能已失效，需重新登录）"}
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -783,6 +864,10 @@ func (p *Pool) AvailableIDs(model string) []string {
 		if s.inFlight >= p.opts.MaxPerAccount {
 			continue
 		}
+		// 凭证失效的号不参与粘性绑定校验：让会话重新分配到活号上。
+		if s.credDead {
+			continue
+		}
 		if now.Before(s.cooldownUntil) || now.Before(s.trippedUntil) {
 			continue
 		}
@@ -812,4 +897,62 @@ func (p *Pool) AllIDs() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// credFingerprint RT 指纹（判定「用户是否重新登录换了新 RT」）。
+//
+// 只取前 12 字节的 SHA-256 十六进制：足够区分不同 RT，又不把 RT 明文
+// 带进日志/内存比较路径。用 sha256 而非直接字符串比较，是因为 RT 属于
+// 长期凭据，指纹化后即便意外打出也不会泄露可用凭证。
+func credFingerprint(rt string) string {
+	if rt == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rt))
+	return hex.EncodeToString(sum[:12])
+}
+
+// MarkCredDead 标记账号凭证已彻底失效（续不回来，只能重新登录）。
+//
+// 与 MarkFailure 的区别：MarkFailure 是「暂时别用」，冷却到点就恢复；
+// MarkCredDead 是「除非用户重新登录，否则永远别用」——后者才能避免
+// 「每 10 分钟空转一次」的周期性失败。
+func (p *Pool) MarkCredDead(id, refreshToken, reason string) {
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.byID[id]
+	if !ok {
+		return
+	}
+	s.credDead = true
+	s.credDeadRT = credFingerprint(refreshToken)
+	s.credDeadReason = truncate(reason, 200)
+	s.lastErr = truncate(reason, 200)
+}
+
+// ReviveCred 手动解除凭证失效标记（面板「重新登录后」或运维诊断用）。
+//
+// 返回是否确实解除了一个标记（便于面板提示）。
+func (p *Pool) ReviveCred(id string) bool {
+	if id == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.byID[id]
+	if !ok || !s.credDead {
+		return false
+	}
+	s.credDead = false
+	s.credDeadRT = ""
+	s.credDeadReason = ""
+	s.cooldownUntil = time.Time{}
+	s.coolKind = ""
+	s.coolReason = ""
+	s.failures = 0
+	s.trippedUntil = time.Time{}
+	return true
 }

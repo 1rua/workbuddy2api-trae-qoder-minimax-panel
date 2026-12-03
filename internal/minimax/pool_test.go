@@ -1,7 +1,12 @@
 package minimax
 
 import (
+	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -484,5 +489,192 @@ func TestStickySurvivesRepeatedPicks(t *testing.T) {
 		p.byID["b"].inFlight++
 		p.mu.Unlock()
 		p.Release("b")
+	}
+}
+
+// TestRefreshFailureCoolsAccount 验证「续期失败」会把账号冷却掉。
+//
+// 回归背景：refresh_token 失效的账号曾一直满足「可选中」条件，每次被选中都在
+// 续期这一步失败，导致请求 502；而且这个号永远占着选号名额，把好号挡在外面。
+// 修复后必须在续期失败时立刻冷却该号（CoolHard），让它退出候选。
+func TestRefreshFailureCoolsAccount(t *testing.T) {
+	acc := &Account{
+		ID: "bad", Label: "Bad", Region: RegionGlobal,
+		AccessToken:  "tok-bad",
+		RefreshToken: "rt-bad",
+		// 已过期 → 触发续期路径（续期会失败，因为指向不可达/无效的 OAuth）。
+		ExpiresAtMs: time.Now().Add(-time.Hour).UnixMilli(),
+	}
+	p := testPool(acc)
+	// 把 OAuth 端点指向一个必然拒绝续期的地址，确保 refreshAccount 返回 false。
+	t.Setenv("MINIMAX_OAUTH_URL", "http://127.0.0.1:1/oauth2/token")
+
+	_, err := p.ensureRefresh(t.Context(), New(), "bad")
+	if err == nil {
+		t.Fatal("续期失败时应返回错误")
+	}
+	// 单号故障：绝不能标记成「整池耗尽」，否则上层会直接失败而不换号。
+	if isPoolExhausted(err) {
+		t.Error("续期失败是单号故障，不该被判为整池耗尽（会导致不换号直接报错）")
+	}
+	// 关键断言：该号必须已被冷却，退出候选列表。
+	if ids := p.AvailableIDs(""); len(ids) != 0 {
+		t.Errorf("续期失败的号应被冷却，实际仍在可用列表：%v", ids)
+	}
+}
+
+// TestPoolExhaustedClassification 验证「整池耗尽」与「单号故障」的区分。
+//
+// 这个区分决定了调用方该不该换号重试：
+//   - 整池耗尽 → 换号无意义，立即报错；
+//   - 单号故障 → 必须换下一个号，否则一个坏号就能打死整个请求。
+func TestPoolExhaustedClassification(t *testing.T) {
+	if !isPoolExhausted(ErrNoAccount) {
+		t.Error("ErrNoAccount 应被判为整池耗尽")
+	}
+	p := testPool(mkAcc("a", "A", RegionGlobal))
+	// 唯一的号冷却后，选号应返回整池耗尽类错误。
+	p.MarkFailure("a", CoolHard, "", "401 unauthorized")
+	if err := p.noAccountErr(PickOptions{Model: "M3"}); !isPoolExhausted(err) {
+		t.Errorf("全部账号冷却时应判为整池耗尽，实际 err=%v exhausted=false", err)
+	}
+	// 手动构造的单号错误不应被判为整池耗尽。
+	single := &poolError{msg: "单号续期失败"}
+	if isPoolExhausted(single) {
+		t.Error("单号故障错误不该被判为整池耗尽")
+	}
+}
+
+// TestChatSkipsRefreshFailedAccount 验证「坏号续期失败 → 自动换好号成功」。
+//
+// 这是本次 502 事故的直接回归测试。事故链路：
+//  1. 号池里 2 个号的 refresh_token 已失效（面板续期巡检每 10 分钟报一次失败）；
+//  2. 但它们的 access_token 还「看起来没过期」（expires_at_ms 是未来时间）；
+//  3. 于是它们一直满足选号条件，被选中后如果走到续期就失败；
+//  4. 旧代码把这次失败直接当成整请求失败 → 502；
+//  5. 用户看到的现象就是「隔几次就 502，但重试又能成」。
+//
+// 修复后：坏号续期失败只冷却它自己，请求继续换下一个号并成功。
+func TestChatSkipsRefreshFailedAccount(t *testing.T) {
+	// 上游：一个永远返回 200 的假服务。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	// 好号：token 未临期，续期检查会直接跳过。
+	good := mkAcc("good", "Good", RegionGlobal)
+	// 坏号：token 已过期 → 必然走续期；RT 无效 → 续期必然失败。
+	bad := &Account{
+		ID:           "bad",
+		Label:        "Bad",
+		Region:       RegionGlobal,
+		AccessToken:  "tok-bad",
+		RefreshToken: "rt-bad",
+		ExpiresAtMs:  time.Now().Add(-time.Hour).UnixMilli(),
+	}
+	p := testPool(bad, good)
+	// 固定选号随机源：让「同分候选」的随机打散恒取第 0 个（即坏号）。
+	// 否则本测试会 50% 概率先选中好号，变成随机性 flaky 测试。
+	p.pickRand = func(n int) int { return 0 }
+	t.Setenv("MINIMAX_OAUTH_URL", "http://127.0.0.1:1/oauth2/token")
+
+	// 客户端指向假上游（自定义基址不会被 ForRegion 改写成官方域名）。
+	c := &Client{BaseURL: upstream.URL, HTTP: upstream.Client(), Region: RegionGlobal}
+
+	res, err := p.Chat(t.Context(), c, ChatRequest{Body: []byte(`{}`), BareModel: "M3"})
+	if err != nil {
+		t.Fatalf("坏号续期失败不该打死整请求（应换号成功），实际报错：%v", err)
+	}
+	defer res.Resp.Body.Close()
+	if res.AccountID != "good" {
+		t.Errorf("应由好号承载请求，实际 %s", res.AccountID)
+	}
+	if res.Attempts < 2 {
+		t.Errorf("应至少换号 1 次才成功，实际尝试 %d 次", res.Attempts)
+	}
+	// 坏号必须已被冷却（后续请求不再反复试它）。
+	if ids := p.AvailableIDs("M3"); len(ids) != 1 || ids[0] != "good" {
+		t.Errorf("坏号应被冷却、只剩好号，实际可用列表：%v", ids)
+	}
+}
+
+// TestCredDeadStopsRotation 验证凭证失效的号不再进入候选（避免周期性空转）。
+//
+// 仅靠 MarkFailure 的 10 分钟冷却不够：冷却到点后该号会被重新选中、再次续期
+// 失败、再次冷却——形成"每 10 分钟空转一次"的周期性噪音，并发高时还会白占
+// 换号次数。必须打到 credDead，直到用户重新登录换了 RT。
+func TestCredDeadStopsRotation(t *testing.T) {
+	bad := &Account{
+		ID: "bad", Label: "Bad",
+		Region:       RegionGlobal,
+		AccessToken:  "tok-bad",
+		RefreshToken: "rt-bad",
+		ExpiresAtMs:  time.Now().Add(-time.Hour).UnixMilli(),
+	}
+	good := mkAcc("good", "Good", RegionGlobal)
+	p := testPool(bad, good)
+	t.Setenv("MINIMAX_OAUTH_URL", "http://127.0.0.1:1/oauth2/token")
+
+	// 标记凭证失效。
+	p.MarkCredDead("bad", "rt-bad", "refresh_token 已失效")
+	if ids := p.AvailableIDs("M3"); len(ids) != 1 || ids[0] != "good" {
+		t.Fatalf("凭证失效的号不该出现在可用列表，实际：%v", ids)
+	}
+	// 即使冷却时间已过，也不该复活（这是与普通冷却的关键差别）。
+	p.mu.Lock()
+	p.byID["bad"].cooldownUntil = time.Time{}
+	p.mu.Unlock()
+	if ids := p.AvailableIDs("M3"); len(ids) != 1 || ids[0] != "good" {
+		t.Errorf("冷却到期不该让凭证失效的号复活，实际：%v", ids)
+	}
+	// 统计里应单独计数，便于面板提示「需重新登录」。
+	if st := p.Stats(); st.Dead != 1 {
+		t.Errorf("Stats.Dead 应为 1，实际 %d", st.Dead)
+	}
+	// 快照要能看出原因。
+	found := false
+	for _, sn := range p.Snapshots() {
+		if sn.ID == "bad" {
+			found = true
+			if !sn.CredDead {
+				t.Error("快照应标记 cred_dead=true")
+			}
+		}
+	}
+	if !found {
+		t.Error("快照里找不到 bad 账号")
+	}
+}
+
+// TestCredDeadRevivedByNewRefreshToken 验证用户重新登录（RT 变化）后账号自动恢复。
+//
+// 否则用户重登完还得重启进程，体验上等于"修不好"。
+func TestCredDeadRevivedByNewRefreshToken(t *testing.T) {
+	p := testPool(mkAcc("a", "A", RegionGlobal))
+	p.MarkCredDead("a", "old-rt", "refresh_token 已失效")
+	if len(p.AvailableIDs("")) != 0 {
+		t.Fatal("标记后不该可用")
+	}
+
+	// 模拟号池文件里该账号换了新 RT（用户重新登录），触发一次重载。
+	dir := t.TempDir()
+	poolFile := filepath.Join(dir, "minimax_accounts.json")
+	acc := mkAcc("a", "A", RegionGlobal)
+	acc.RefreshToken = "new-rt-after-relogin"
+	buf, _ := json.Marshal(&PoolFile{Accounts: []*Account{acc}})
+	if err := os.WriteFile(poolFile, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MINIMAX_POOL_FILE", poolFile)
+
+	p.Reload()
+	if ids := p.AvailableIDs(""); len(ids) != 1 || ids[0] != "a" {
+		t.Errorf("换了新 RT 后账号应自动恢复可用，实际：%v", ids)
+	}
+	if st := p.Stats(); st.Dead != 0 {
+		t.Errorf("恢复后 Dead 应归零，实际 %d", st.Dead)
 	}
 }
