@@ -314,3 +314,50 @@ func TestParseUsageCarriesCache(t *testing.T) {
 		t.Errorf("缓存字段错误：read=%d creation=%d", u.CacheReadTokens, u.CacheCreationToken)
 	}
 }
+
+// TestBuildOpenAIUsageCacheAliases 验证 usage 输出包含下游需要的所有缓存别名。
+//
+// 回归背景：只输出 prompt/completion/total 三个基础字段时，sub2api 这类
+// 中转站的「缓存命中」列一直是空——它读的是 cache_read_input_tokens /
+// prompt_cache_hit_tokens 这一族。cn: 通道早已对齐，minimax 曾漏掉。
+func TestBuildOpenAIUsageCacheAliases(t *testing.T) {
+	out := buildOpenAIUsage(7, 28, 197, 12)
+
+	// 基础字段
+	if out["prompt_tokens"] != 7 || out["completion_tokens"] != 28 || out["total_tokens"] != 35 {
+		t.Errorf("基础字段错误：%v", out)
+	}
+	// 缓存别名（三个都要有，不同下游读不同名）
+	for _, k := range []string{
+		"cache_read_input_tokens", "cached_tokens", "prompt_cache_hit_tokens",
+	} {
+		if out[k] != 197 {
+			t.Errorf("%s 应为 197，实际 %v", k, out[k])
+		}
+	}
+	// 未命中 / 新建
+	if out["prompt_cache_miss_tokens"] != 7 {
+		t.Errorf("prompt_cache_miss_tokens 应为 7，实际 %v", out["prompt_cache_miss_tokens"])
+	}
+	if out["cache_creation_input_tokens"] != 12 || out["prompt_cache_write_tokens"] != 12 {
+		t.Errorf("创建量字段错误：%v", out)
+	}
+	// 嵌套形态
+	if d, ok := out["prompt_tokens_details"].(map[string]any); !ok || d["cached_tokens"] != 197 {
+		t.Errorf("prompt_tokens_details.cached_tokens 错误：%v", out["prompt_tokens_details"])
+	}
+}
+
+// TestBuildOpenAIUsageNoCache 验证未观测到缓存时不编造 0 值字段。
+func TestBuildOpenAIUsageNoCache(t *testing.T) {
+	out := buildOpenAIUsage(10, 5, 0, 0)
+	if _, ok := out["prompt_cache_hit_tokens"]; ok {
+		t.Error("无缓存观测时不该输出缓存字段（避免下游显示 0% 噪声）")
+	}
+	if _, ok := out["prompt_tokens_details"]; ok {
+		t.Error("无缓存观测时不该输出 prompt_tokens_details")
+	}
+	if out["total_tokens"] != 15 {
+		t.Errorf("total 应为 15，实际 %v", out["total_tokens"])
+	}
+}

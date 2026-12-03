@@ -228,8 +228,10 @@ func ConvertResponse(raw []byte, model string, created int64) ([]byte, error) {
 		} `json:"content"`
 		StopReason string `json:"stop_reason"`
 		Usage      struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -264,11 +266,8 @@ func ConvertResponse(raw []byte, model string, created int64) ([]byte, error) {
 		"choices": []map[string]any{{
 			"index": 0, "message": msg, "finish_reason": mapStopReason(in.StopReason, len(toolCalls) > 0),
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":     in.Usage.InputTokens,
-			"completion_tokens": in.Usage.OutputTokens,
-			"total_tokens":      in.Usage.InputTokens + in.Usage.OutputTokens,
-		},
+		"usage": buildOpenAIUsage(in.Usage.InputTokens, in.Usage.OutputTokens,
+			in.Usage.CacheReadInputTokens, in.Usage.CacheCreationTokens),
 	}
 	return json.Marshal(out)
 }
@@ -317,4 +316,50 @@ func ParseUsage(raw []byte) (StreamUsage, bool) {
 		CacheCreationToken: in.Usage.CacheCreationTokens,
 		HasUsage:           true,
 	}, true
+}
+
+// buildOpenAIUsage 构造 OpenAI 兼容的 usage 对象（含缓存命中所有别名）。
+//
+// 为什么要输出这么多别名：不同下游读的字段不一样。
+//   - OpenAI 标准 / 多数客户端：prompt_tokens_details.cached_tokens
+//   - 部分国内中转与统计器：prompt_cache_hit_tokens / prompt_cache_miss_tokens
+//   - Anthropic 风格消费方：cache_read_input_tokens
+//
+// 只给基础三个字段时，sub2api 这类中转站的「缓存命中」列会一直是空——
+// 它读的是 cache_read_input_tokens / prompt_cache_hit_tokens 这一族。
+// 本网关的 cn: 通道（internal/upstream/usage.go）早已对齐这套别名，
+// minimax 通道此前漏了，这里补齐以保持两条链路对下游完全等价。
+//
+// Anthropic 语义：input_tokens 不含缓存部分；cache_read_input_tokens 是命中量，
+// cache_creation_input_tokens 是本次新建（计为未命中）。
+func buildOpenAIUsage(input, output, cacheRead, cacheCreation int) map[string]any {
+	hit := cacheRead
+	if hit < 0 {
+		hit = 0
+	}
+	miss := input
+	if miss < 0 {
+		miss = 0
+	}
+
+	out := map[string]any{
+		"prompt_tokens":     input,
+		"completion_tokens": output,
+		"total_tokens":      input + output,
+	}
+
+	// 缓存族：只有在确实观测到缓存用量时才输出，避免给下游编造 0 值
+	// （未启用缓存的请求不该出现「命中率 0%」这类噪声）。
+	if cacheRead > 0 || cacheCreation > 0 {
+		out["cache_read_input_tokens"] = hit
+		out["cache_creation_input_tokens"] = cacheCreation
+		out["cached_tokens"] = hit
+		out["prompt_cache_hit_tokens"] = hit
+		out["prompt_cache_miss_tokens"] = miss
+		out["prompt_cache_write_tokens"] = cacheCreation
+		out["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": hit,
+		}
+	}
+	return out
 }

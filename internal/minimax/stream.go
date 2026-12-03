@@ -197,11 +197,13 @@ func WriteOpenAIStream(w http.ResponseWriter, body io.Reader, model string, crea
 			"id": chunkID, "object": "chat.completion.chunk",
 			"created": created, "model": model,
 			"choices": []map[string]any{},
-			"usage": map[string]any{
-				"prompt_tokens":     usage.InputTokens,
-				"completion_tokens": usage.OutputTokens,
-				"total_tokens":      usage.Total(),
-			},
+			// 与 cn: 通道保持同一字段集（含缓存别名）：sub2api 等中转站
+			// 靠 cache_read_input_tokens / prompt_cache_hit_tokens 统计缓存命中，
+			// 只给基础三个字段会让它那边的「缓存命中」永远为空。
+			"usage": buildOpenAIUsage(
+				int(usage.InputTokens), int(usage.OutputTokens),
+				int(usage.CacheReadTokens), int(usage.CacheCreationToken),
+			),
 		}); err != nil {
 			return usage, err
 		}
