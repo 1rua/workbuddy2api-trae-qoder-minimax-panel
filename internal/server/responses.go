@@ -614,11 +614,11 @@ func chatUsageToResponses(chat map[string]any) map[string]any {
 		},
 	}
 	if hit, ok := upstream.UsageCacheHitTokens(u); ok && hit > 0 {
-		// OpenAI Responses 语义：input_tokens **包含**缓存命中部分
-		// （input_tokens = cached + 未命中）。而 chat 侧的来源可能是
-		// Anthropic 风格（input_tokens 不含缓存），这里必须补齐，
-		// 否则下游会看到 cached_tokens 大于 input_tokens 的矛盾数据，
-		// 部分中转站（如 sub2api）会因此判定 usage 不可信而丢弃缓存值。
+		// OpenAI Responses 语义：input_tokens **包含**缓存命中部分。
+		// chat 侧（buildOpenAIUsage）已按此口径构造 prompt_tokens，
+		// 正常情况下面无需再加。这里保留 max() 兜底：万一上游/适配层
+		// 给出「cached > input」的矛盾组合（Anthropic 风格未换算时会出现），
+		// 至少保证不把矛盾数据抛给下游——那会让中转站判定 usage 不可信。
 		if in < int64(hit) {
 			in = int64(hit)
 			res["input_tokens"] = in

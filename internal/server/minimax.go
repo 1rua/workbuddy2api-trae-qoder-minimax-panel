@@ -150,10 +150,13 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 		// 回填用量：wb2api 自身日志/用量桶靠这些字段统计。
 		// 早期实现完全没填 → 运行日志里 token 恒为 "-"，与响应里缺 usage 是同一个根因。
 		if st != nil && usage.HasUsage {
-			st.promptTokens = usage.InputTokens
+			// 口径：OpenAI prompt_tokens = Anthropic input_tokens + 缓存命中量。
+			// Anthropic 的 input_tokens 不含缓存部分，漏加会让"输入"偏小；
+			// 用量桶再按 prompt-hit 算未命中就会得到负数（被截成 0）。
+			st.promptTokens = usage.InputTokens + usage.CacheReadTokens
 			st.completionTokens = usage.OutputTokens
-			st.totalTokens = usage.Total()
-			st.toks = int(usage.Total())
+			st.totalTokens = st.promptTokens + st.completionTokens
+			st.toks = int(st.totalTokens)
 			// 缓存命中：上游 Anthropic 协议给的槽位是 cache_read_input_tokens
 			// （命中）/ cache_creation_input_tokens（本次新建，非命中）。
 			//
@@ -161,8 +164,8 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 			// 会把这段数据整体忽略——只赋 cacheHit 而不置标记，缓存命中率永远不显示。
 			if usage.CacheReadTokens > 0 || usage.CacheCreationToken > 0 {
 				st.cacheHit = usage.CacheReadTokens
-				// 未命中 = 输入里没走缓存的部分。Anthropic 的 input_tokens 本身
-				// 已不含 cache_read（见其 usage 语义），故直接用 input + creation。
+				// 未命中 = Anthropic 的 input_tokens（它本身就是未走缓存的部分）
+				// + 本次新建的缓存（creation 也算"未命中命中"）。
 				st.cacheMiss = usage.InputTokens + usage.CacheCreationToken
 				st.hasCache = true
 			}
@@ -184,10 +187,11 @@ func (h *Handler) minimaxChat(w http.ResponseWriter, r *http.Request, body []byt
 	// 回填用量（非流式）：与流式同一套字段，保证两条路径的日志/用量桶一致。
 	if st != nil {
 		if pu, ok := minimax.ParseUsage(raw); ok {
-			st.promptTokens = pu.InputTokens
+			// 同流式口径：input + 缓存命中 = OpenAI 的 prompt_tokens。
+			st.promptTokens = pu.InputTokens + pu.CacheReadTokens
 			st.completionTokens = pu.OutputTokens
-			st.totalTokens = pu.Total()
-			st.toks = int(pu.Total())
+			st.totalTokens = st.promptTokens + st.completionTokens
+			st.toks = int(st.totalTokens)
 			// 缓存命中口径与流式一致（见流式分支注释：必须同时置 hasCache）。
 			if pu.CacheReadTokens > 0 || pu.CacheCreationToken > 0 {
 				st.cacheHit = pu.CacheReadTokens

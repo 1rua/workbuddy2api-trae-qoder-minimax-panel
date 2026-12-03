@@ -239,14 +239,15 @@ func TestWriteOpenAIStreamEmitsUsage(t *testing.T) {
 	if !strings.Contains(body, `"usage"`) {
 		t.Fatal("流式输出缺少 usage 字段（下游会统计为 0 token）")
 	}
-	if !strings.Contains(body, `"prompt_tokens":7`) {
-		t.Errorf("usage 里 prompt_tokens 应为 7，实际输出：%s", body)
+	// OpenAI 口径：prompt_tokens = Anthropic input(7) + 缓存命中(197) = 204
+	if !strings.Contains(body, `"prompt_tokens":204`) {
+		t.Errorf("usage 里 prompt_tokens 应为 204（input 7 + cache 197），实际输出：%s", body)
 	}
 	if !strings.Contains(body, `"completion_tokens":28`) {
 		t.Errorf("usage 里 completion_tokens 应为 28，实际输出：%s", body)
 	}
-	if !strings.Contains(body, `"total_tokens":35`) {
-		t.Errorf("usage 里 total_tokens 应为 35，实际输出：%s", body)
+	if !strings.Contains(body, `"total_tokens":232`) {
+		t.Errorf("usage 里 total_tokens 应为 232（204+28），实际输出：%s", body)
 	}
 }
 
@@ -321,11 +322,12 @@ func TestParseUsageCarriesCache(t *testing.T) {
 // 中转站的「缓存命中」列一直是空——它读的是 cache_read_input_tokens /
 // prompt_cache_hit_tokens 这一族。cn: 通道早已对齐，minimax 曾漏掉。
 func TestBuildOpenAIUsageCacheAliases(t *testing.T) {
+	// 参数语义：input=7(未命中) output=28 cacheRead=197 cacheCreation=12
 	out := buildOpenAIUsage(7, 28, 197, 12)
 
-	// 基础字段
-	if out["prompt_tokens"] != 7 || out["completion_tokens"] != 28 || out["total_tokens"] != 35 {
-		t.Errorf("基础字段错误：%v", out)
+	// 基础字段：prompt_tokens 必须含缓存命中（OpenAI 口径）
+	if out["prompt_tokens"] != 204 || out["completion_tokens"] != 28 || out["total_tokens"] != 232 {
+		t.Errorf("基础字段错误（prompt 应为 7+197=204，total=204+28=232）：%v", out)
 	}
 	// 缓存别名（三个都要有，不同下游读不同名）
 	for _, k := range []string{
@@ -335,9 +337,15 @@ func TestBuildOpenAIUsageCacheAliases(t *testing.T) {
 			t.Errorf("%s 应为 197，实际 %v", k, out[k])
 		}
 	}
-	// 未命中 / 新建
+	// 未命中 = Anthropic input（本身就是未走缓存的部分）
 	if out["prompt_cache_miss_tokens"] != 7 {
 		t.Errorf("prompt_cache_miss_tokens 应为 7，实际 %v", out["prompt_cache_miss_tokens"])
+	}
+	// 一致性：命中 + 未命中 必须等于 prompt_tokens（下游会按此校验）
+	hit := out["prompt_cache_hit_tokens"].(int)
+	miss := out["prompt_cache_miss_tokens"].(int)
+	if hit+miss != out["prompt_tokens"].(int) {
+		t.Errorf("hit(%d)+miss(%d) 应等于 prompt_tokens(%v)", hit, miss, out["prompt_tokens"])
 	}
 	if out["cache_creation_input_tokens"] != 12 || out["prompt_cache_write_tokens"] != 12 {
 		t.Errorf("创建量字段错误：%v", out)
